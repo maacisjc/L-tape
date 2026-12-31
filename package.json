@@ -7,7 +7,7 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
-    "test": "node --test tests/gameLogic.test.mjs tests/security.test.mjs tests/scoreboardLogic.test.mjs",
+    "test": "node --test tests/gameLogic.test.mjs tests/security.test.mjs tests/scoreboardLogic.test.mjs tests/adminLogic.test.mjs",
     "build": "npx expo export -p web",
     "predeploy": "npx expo export -p web",
     "deploy": "gh-pages -d dist"

@@ -8,9 +8,16 @@ export function getStageLength(stage) {
   return keys.length > 0 ? keys.length : 20;
 }
 
-export function createInitialRaceState(players, stageKey, stage, randomFn = secureRandom) {
+export function createInitialRaceState(
+  players,
+  stageKey,
+  stage,
+  randomFn = secureRandom,
+  pifPafDuration = PIF_PAF_DURATION
+) {
   const stageData = stage?.data || {};
   const stageLength = getStageLength(stage);
+  const safePifPaf = Math.max(60, Math.min(3600, Math.floor(Number(pifPafDuration) || PIF_PAF_DURATION)));
   const minPuncture = Math.min(4, Math.max(2, stageLength - 2));
   const maxPuncture = Math.max(minPuncture, stageLength - 3);
 
@@ -31,10 +38,11 @@ export function createInitialRaceState(players, stageKey, stage, randomFn = secu
     raceUid: generateSecureId('race'),
     stageKey,
     stageLength,
+    pifPafDuration: safePifPaf,
     globalTimer: 0,
     ps,
     spr: false,
-    st: PIF_PAF_DURATION,
+    st: safePifPaf,
     sprintActivatorId: null,
     isPifPafCompleted: false,
     pifPafPendingRanking: false,
@@ -187,7 +195,7 @@ export function pressPlayer(state, playerId, stage) {
 
     if (!state.spr && !state.isPifPafCompleted) {
       nextSpr = true;
-      nextSt = PIF_PAF_DURATION;
+      nextSt = state.pifPafDuration || PIF_PAF_DURATION;
       nextActivator = playerId;
       nextPending = false;
       events.push({ type: 'SPRINT_ALERT', player: updatedPlayer });
@@ -307,7 +315,7 @@ export function vomiPlayer(state, playerId, stage) {
     );
     if (remainingAtMax.length === 0) {
       nextSpr = false;
-      nextSt = PIF_PAF_DURATION;
+      nextSt = state.pifPafDuration || PIF_PAF_DURATION;
       nextActivator = null;
       nextPending = false;
     } else if (state.sprintActivatorId === playerId) {
@@ -363,7 +371,7 @@ export function completePifPafRanking(state, orderedPlayers, stage) {
     ps: nextPs,
     ranking: nextRanking,
     spr: false,
-    st: PIF_PAF_DURATION,
+    st: state.pifPafDuration || PIF_PAF_DURATION,
     sprintActivatorId: null,
     pifPafPendingRanking: false,
     isPifPafCompleted: true,

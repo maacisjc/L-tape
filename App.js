@@ -12,6 +12,7 @@ import StageSelectionScreen from './src/screens/StageSelectionScreen.js';
 import GameScreen from './src/screens/GameScreen.js';
 import PodiumScreen from './src/screens/PodiumScreen.js';
 import ScoreboardScreen from './src/screens/ScoreboardScreen.js';
+import AdminScreen from './src/screens/AdminScreen.js';
 import { COLORS, injectWebFlandersStyles } from './src/theme/flandersTheme.js';
 import { registerPwaServiceWorker } from './src/utils/pwa.js';
 
@@ -29,6 +30,21 @@ const FLANDERS_NAV_THEME = {
   },
 };
 
+const LINKING_CONFIG = {
+  prefixes: [],
+  config: {
+    screens: {
+      Home: '',
+      Players: 'players',
+      StageSelection: 'stages',
+      Race: 'race',
+      Podium: 'podium',
+      Scoreboard: 'scores',
+      Admin: 'admin',
+    },
+  },
+};
+
 injectWebFlandersStyles();
 
 export default function App() {
@@ -40,7 +56,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <SafeAreaProvider>
-        <NavigationContainer theme={FLANDERS_NAV_THEME}>
+        <NavigationContainer theme={FLANDERS_NAV_THEME} linking={LINKING_CONFIG}>
           <Stack.Navigator
             screenOptions={{
               headerShown: false,
@@ -53,6 +69,7 @@ export default function App() {
             <Stack.Screen name="Race" component={GameScreen} />
             <Stack.Screen name="Podium" component={PodiumScreen} />
             <Stack.Screen name="Scoreboard" component={ScoreboardScreen} />
+            <Stack.Screen name="Admin" component={AdminScreen} />
           </Stack.Navigator>
         </NavigationContainer>
         {Platform.OS === 'web' && (

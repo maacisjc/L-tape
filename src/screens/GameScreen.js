@@ -36,6 +36,19 @@ import {
   formatGlobalTime,
 } from '../utils/gameLogic';
 import { saveActiveRace, clearActiveRace } from '../utils/storage';
+import {
+  DEFAULT_GAME_SETTINGS,
+  resolveStageConfig,
+} from '../utils/gameConfig';
+import { applyAdminRaceCommand } from '../utils/adminRaceCommands';
+import {
+  fetchGameSettings,
+  publishLiveRaceState,
+  markLiveRaceStatus,
+  fetchPendingRaceCommands,
+  acknowledgeRaceCommand,
+  subscribeToRaceCommands,
+} from '../utils/adminService';
 import { useScreenWakeLock } from '../utils/useScreenWakeLock';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
@@ -57,15 +70,34 @@ export default function GameScreen({ route, navigation }) {
   const useNativeDriver = Platform.OS !== 'web';
   const CH = SH < 520 ? 114 : SH < 680 ? 148 : 185;
 
-  const { players: initP = [], stageKey, restoredRace = null } = route.params || {};
-  const currentStage = STAGES[stageKey] || null;
+  const {
+    players: initP = [],
+    stageKey,
+    restoredRace = null,
+    gameSettings: initialGameSettings = null,
+  } = route.params || {};
+
+  const [gameSettings, setGameSettings] = useState(
+    () => initialGameSettings || DEFAULT_GAME_SETTINGS
+  );
+  const currentStage = useMemo(
+    () => resolveStageConfig(stageKey, STAGES[stageKey] || null, gameSettings),
+    [stageKey, gameSettings]
+  );
+  const pifPafDuration = gameSettings?.pif_paf_duration || PIF_PAF_DURATION;
 
   // --- ÉTAT PRINCIPAL DE LA COURSE ---
   const [raceState, setRaceState] = useState(() => {
+    const initialStage = resolveStageConfig(
+      stageKey,
+      STAGES[stageKey] || null,
+      initialGameSettings || DEFAULT_GAME_SETTINGS
+    );
+    const initialPifPaf = initialGameSettings?.pif_paf_duration || PIF_PAF_DURATION;
     if (restoredRace && restoredRace.stageKey === stageKey && Array.isArray(restoredRace.ps)) {
       return restoredRace;
     }
-    return createInitialRaceState(initP, stageKey, currentStage);
+    return createInitialRaceState(initP, stageKey, initialStage, undefined, initialPifPaf);
   });
 
   const raceRef = useRef(raceState);
@@ -82,6 +114,37 @@ export default function GameScreen({ route, navigation }) {
   const [showPifPafRanking, setShowPifPafRanking] = useState(false);
   const [pifPafRanking, setPifPafRanking] = useState([]);
   const [showQuitConfirm, setShowQuitConfirm] = useState(false);
+  const [adminAnnouncement, setAdminAnnouncement] = useState(null); // { message, tone }
+
+  const pausedRef = useRef(paused);
+  useEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
+  const announcementRef = useRef(adminAnnouncement);
+  useEffect(() => {
+    announcementRef.current = adminAnnouncement;
+  }, [adminAnnouncement]);
+  const currentStageRef = useRef(currentStage);
+  useEffect(() => {
+    currentStageRef.current = currentStage;
+  }, [currentStage]);
+  const pifPafDurationRef = useRef(pifPafDuration);
+  useEffect(() => {
+    pifPafDurationRef.current = pifPafDuration;
+  }, [pifPafDuration]);
+  const lastLivePushAtRef = useRef(0);
+  const processedCommandIdsRef = useRef(new Set());
+
+  // Charger les derniers paramètres globaux si non passés
+  useEffect(() => {
+    let mounted = true;
+    fetchGameSettings().then(({ settings }) => {
+      if (mounted && settings) setGameSettings(settings);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const allowExitRef = useRef(false);
   const isFocusedRef = useRef(isFocused);
@@ -129,10 +192,29 @@ export default function GameScreen({ route, navigation }) {
     };
   }, []);
 
+  const pushLiveSnapshot = useCallback(
+    (stateSnapshot, opts = {}) => {
+      if (!currentStageRef.current || !stateSnapshot?.raceUid) return;
+      lastLivePushAtRef.current = Date.now();
+      publishLiveRaceState({
+        raceState: stateSnapshot,
+        stageTitle: currentStageRef.current.title,
+        paused: opts.paused ?? pausedRef.current,
+        status: opts.status ?? null,
+        activeAnnouncement:
+          opts.activeAnnouncement !== undefined
+            ? opts.activeAnnouncement
+            : announcementRef.current?.message || null,
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     if (!currentStage) return;
     if (raceFinished) {
       clearActiveRace();
+      pushLiveSnapshot(raceState, { status: 'finished', paused: false });
       return;
     }
     const now = Date.now();
@@ -140,7 +222,16 @@ export default function GameScreen({ route, navigation }) {
       lastSavedAtRef.current = now;
       saveActiveRace(raceState);
     }
-  }, [raceState, raceFinished, currentStage]);
+    if (now - lastLivePushAtRef.current >= 3000) {
+      pushLiveSnapshot(raceState);
+    }
+  }, [raceState, raceFinished, currentStage, pushLiveSnapshot]);
+
+  // Publication immédiate au montage et à chaque bascule pause/reprise
+  useEffect(() => {
+    if (!currentStage || isRaceOver(raceRef.current)) return;
+    pushLiveSnapshot(raceRef.current, { paused });
+  }, [paused, currentStage, pushLiveSnapshot]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
@@ -242,15 +333,130 @@ export default function GameScreen({ route, navigation }) {
             break;
           case 'RACE_OVER':
             clearActiveRace();
+            pushLiveSnapshot(nextState, { status: 'finished', paused: false });
             navigateToPodium(nextState, 400);
+            break;
+          case 'ADMIN_ANNOUNCEMENT':
+            if (ev.message) {
+              setAdminAnnouncement({ message: ev.message, tone: ev.tone || 'yellow' });
+            } else {
+              setAdminAnnouncement(null);
+            }
+            break;
+          case 'ADMIN_NOTICE':
+            if (ev.message) {
+              setAdminAnnouncement({ message: ev.message, tone: 'cyan' });
+            }
             break;
           default:
             break;
         }
       }
     },
-    [navigateToPodium]
+    [navigateToPodium, pushLiveSnapshot]
   );
+
+  // --- RÉCEPTION DES COMMANDES ADMIN EN DIRECT (REALTIME + FALLBACK POLL) ---
+  const processRemoteCommand = useCallback(
+    async (cmd) => {
+      if (!cmd || !cmd.id || processedCommandIdsRef.current.has(cmd.id)) return;
+      processedCommandIdsRef.current.add(cmd.id);
+
+      const stage = currentStageRef.current;
+      if (!stage) {
+        await acknowledgeRaceCommand(cmd.id, 'failed', 'Étape indisponible');
+        return;
+      }
+
+      const result = applyAdminRaceCommand(raceRef.current, cmd, stage, {
+        paused: pausedRef.current,
+        pifPafDuration: pifPafDurationRef.current,
+      });
+
+      if (result.state !== raceRef.current) {
+        commitState(result.state);
+        lastSavedAtRef.current = Date.now();
+        if (!isRaceOver(result.state)) {
+          saveActiveRace(result.state);
+        }
+      }
+      if (result.paused !== pausedRef.current) {
+        pausedRef.current = result.paused;
+        setPaused(result.paused);
+      }
+
+      if (result.events && result.events.length > 0) {
+        handleEvents(result.events, result.state);
+      }
+
+      await acknowledgeRaceCommand(cmd.id, 'applied', result.note || 'OK');
+
+      if (result.forceAction === 'FORCE_FINISH') {
+        await clearActiveRace();
+        pushLiveSnapshot(result.state, { status: 'finished', paused: false });
+        allowExitRef.current = true;
+        navigation.navigate('Podium', {
+          ranking: result.state.ranking,
+          eliminated: result.state.ps.filter((p) => p.dnf || p.dope),
+          allPlayers: result.state.ps,
+          isGameOver: true,
+          stageKey,
+          stageTitle: stage.title || '',
+          globalTimer: result.state.globalTimer,
+          raceUid: result.state.raceUid,
+        });
+        return;
+      }
+
+      if (result.forceAction === 'FORCE_ABORT') {
+        await clearActiveRace();
+        await markLiveRaceStatus(raceRef.current.raceUid, 'abandoned');
+        allowExitRef.current = true;
+        navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
+        return;
+      }
+
+      const nextAnnouncementText =
+        cmd.command_type === 'ANNOUNCEMENT'
+          ? (cmd.payload?.message || '').trim() || null
+          : undefined;
+      pushLiveSnapshot(result.state, {
+        paused: result.paused,
+        activeAnnouncement: nextAnnouncementText,
+      });
+    },
+    [commitState, handleEvents, navigation, pushLiveSnapshot, stageKey]
+  );
+
+  useEffect(() => {
+    const uid = raceRef.current?.raceUid;
+    if (!uid || !currentStage) return undefined;
+
+    let active = true;
+    const drainPending = async () => {
+      const pending = await fetchPendingRaceCommands(uid);
+      for (const cmd of pending) {
+        if (!active) break;
+        await processRemoteCommand(cmd);
+      }
+    };
+
+    drainPending();
+    const unsub = subscribeToRaceCommands(uid, (cmd) => {
+      if (active) processRemoteCommand(cmd);
+    });
+    const poll = setInterval(() => {
+      if (active && !isRaceOver(raceRef.current)) {
+        drainPending();
+      }
+    }, 5000);
+
+    return () => {
+      active = false;
+      unsub();
+      clearInterval(poll);
+    };
+  }, [currentStage, processRemoteCommand]);
 
   // --- TIMER BASÉ SUR L'HORODATAGE RÉEL ---
   useEffect(() => {
@@ -286,6 +492,7 @@ export default function GameScreen({ route, navigation }) {
         commitState(next);
         lastSavedAtRef.current = Date.now();
         if (!isRaceOver(next)) saveActiveRace(next);
+        pushLiveSnapshot(next, { status: isRaceOver(next) ? 'finished' : null });
       }
       if (events.length > 0) {
         handleEvents(events, next);
@@ -302,6 +509,7 @@ export default function GameScreen({ route, navigation }) {
         commitState(next);
         lastSavedAtRef.current = Date.now();
         if (!isRaceOver(next)) saveActiveRace(next);
+        pushLiveSnapshot(next, { status: isRaceOver(next) ? 'finished' : null });
       }
       if (events.length > 0) {
         handleEvents(events, next);
@@ -318,6 +526,7 @@ export default function GameScreen({ route, navigation }) {
         commitState(next);
         lastSavedAtRef.current = Date.now();
         saveActiveRace(next);
+        pushLiveSnapshot(next);
       }
     },
     [currentStage, commitState]
@@ -340,14 +549,17 @@ export default function GameScreen({ route, navigation }) {
     setPifPafRanking([]);
     if (over) {
       clearActiveRace();
+      pushLiveSnapshot(next, { status: 'finished', paused: false });
       navigateToPodium(next, 400);
     } else {
       saveActiveRace(next);
+      pushLiveSnapshot(next);
     }
-  }, [currentStage, pifPafRanking, commitState, navigateToPodium]);
+  }, [currentStage, pifPafRanking, commitState, navigateToPodium, pushLiveSnapshot]);
 
   const handleSaveAndQuit = async () => {
     await saveActiveRace(raceRef.current);
+    pushLiveSnapshot(raceRef.current, { status: 'paused', paused: true });
     allowExitRef.current = true;
     setShowQuitConfirm(false);
     navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
@@ -355,6 +567,7 @@ export default function GameScreen({ route, navigation }) {
 
   const handleAbandonRace = async () => {
     await clearActiveRace();
+    await markLiveRaceStatus(raceRef.current.raceUid, 'abandoned');
     allowExitRef.current = true;
     setShowQuitConfirm(false);
     navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
@@ -944,6 +1157,57 @@ export default function GameScreen({ route, navigation }) {
           </View>
         </View>
 
+        {/* ANNONCE EN DIRECT DE LA DIRECTION DE COURSE */}
+        {adminAnnouncement?.message ? (
+          <View
+            style={[
+              s.adminBroadcastBar,
+              {
+                backgroundColor:
+                  adminAnnouncement.tone === 'red'
+                    ? COLORS.red
+                    : adminAnnouncement.tone === 'cyan'
+                      ? COLORS.cyan
+                      : adminAnnouncement.tone === 'green'
+                        ? COLORS.green
+                        : COLORS.yellow,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                s.adminBroadcastText,
+                {
+                  color:
+                    adminAnnouncement.tone === 'red' ? COLORS.white : COLORS.ink,
+                },
+              ]}
+              numberOfLines={2}
+            >
+              📢 DIRECTION DE COURSE : {adminAnnouncement.message}
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                setAdminAnnouncement(null);
+                pushLiveSnapshot(raceRef.current, { activeAnnouncement: null });
+              }}
+              style={s.adminBroadcastDismiss}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer l'annonce"
+            >
+              <Text
+                style={{
+                  color: adminAnnouncement.tone === 'red' ? COLORS.white : COLORS.ink,
+                  fontWeight: '900',
+                  fontSize: 13,
+                }}
+              >
+                ✕
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
         {/* BARRE PIF PAF OU BOUTON DE RÉOUVERTURE */}
         {spr && st > 0 && (
           <View
@@ -980,6 +1244,7 @@ export default function GameScreen({ route, navigation }) {
               style={s.endElimBtn}
               onPress={() => {
                 clearActiveRace();
+                pushLiveSnapshot(raceRef.current, { status: 'finished', paused: false });
                 navigation.navigate('Podium', {
                   ranking: [],
                   eliminated: ps,
@@ -1108,7 +1373,7 @@ export default function GameScreen({ route, navigation }) {
               <Text style={[s.mT, { color: COLORS.red }]}>PIF PAF GÉNÉRAL !</Text>
               <Text style={s.mHighlight}>{sprintAlertPlayer?.name}</Text>
               <Text style={s.mSub}>
-                Atteint le dernier niveau ! Le chrono final de {Math.round(PIF_PAF_DURATION / 60)} min est lancé.
+                Atteint le dernier niveau ! Le chrono final de {Math.round(pifPafDuration / 60)} min est lancé.
               </Text>
               <FlandersButton
                 label="C'EST PARTI  →"
@@ -1729,5 +1994,26 @@ const s = StyleSheet.create({
     color: COLORS.white,
     fontSize: 14,
     fontWeight: '800',
+  },
+  adminBroadcastBar: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    gap: 10,
+  },
+  adminBroadcastText: {
+    flex: 1,
+    fontFamily: FONTS.display,
+    fontSize: 12,
+    fontWeight: '900',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  adminBroadcastDismiss: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
   },
 });

@@ -1,5 +1,5 @@
 // src/screens/StageSelectionScreen.js
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -16,6 +16,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Polyline, Defs, LinearGradient, Stop, Path, Line, Rect } from 'react-native-svg';
 import { STAGES, STAGES_LIST } from '../data/StagesData';
 import { clearActiveRace } from '../utils/storage';
+import {
+  DEFAULT_GAME_SETTINGS,
+  resolveStageConfig,
+  resolveStagesList,
+} from '../utils/gameConfig';
+import { fetchGameSettings } from '../utils/adminService';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
 import {
@@ -27,10 +33,9 @@ import {
   CobbleRibbon,
 } from '../components/FlandersUI';
 
-const getEstimatedDuration = (stageId) => {
-  const stage = STAGES[stageId];
-  if (!stage) return '?';
-  const totalSec = Object.values(stage.data).reduce((sum, d) => sum + (d.t || 0), 0);
+const getEstimatedDuration = (stageObj) => {
+  if (!stageObj) return '?';
+  const totalSec = Object.values(stageObj.data || {}).reduce((sum, d) => sum + (d.t || 0), 0);
   const totalMin = Math.round(totalSec / 60);
   if (totalMin >= 60) {
     const h = Math.floor(totalMin / 60);
@@ -40,15 +45,13 @@ const getEstimatedDuration = (stageId) => {
   return `~${totalMin}m`;
 };
 
-const getLevelCount = (stageId) => {
-  const stage = STAGES[stageId];
-  return stage ? Object.keys(stage.heights).length : '?';
+const getLevelCount = (stageObj) => {
+  return stageObj ? Object.keys(stageObj.heights || {}).length : '?';
 };
 
-const getRavitoCount = (stageId) => {
-  const stage = STAGES[stageId];
-  if (!stage) return 0;
-  return Object.values(stage.data).filter((d) => d.r).length;
+const getRavitoCount = (stageObj) => {
+  if (!stageObj) return 0;
+  return Object.values(stageObj.data || {}).filter((d) => d.r).length;
 };
 
 const DifficultyBars = ({ difficulty, color }) => {
@@ -148,6 +151,24 @@ export default function StageSelectionScreen({ navigation, route }) {
   const [selectedStage, setSelectedStage] = useState(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [infoStage, setInfoStage] = useState(null);
+  const [gameSettings, setGameSettings] = useState(DEFAULT_GAME_SETTINGS);
+
+  useEffect(() => {
+    let mounted = true;
+    if (isFocused) {
+      fetchGameSettings().then(({ settings }) => {
+        if (mounted && settings) setGameSettings(settings);
+      });
+    }
+    return () => {
+      mounted = false;
+    };
+  }, [isFocused]);
+
+  const activeStagesList = useMemo(
+    () => resolveStagesList(STAGES_LIST, gameSettings, { hideDisabled: true }),
+    [gameSettings]
+  );
 
   const openInfo = (stage) => {
     setInfoStage(stage);
@@ -157,8 +178,8 @@ export default function StageSelectionScreen({ navigation, route }) {
   const handleStartRace = useCallback(async () => {
     if (!selectedStage || players.length < 2) return;
     await clearActiveRace();
-    navigation.navigate('Race', { stageKey: selectedStage.id, players });
-  }, [selectedStage, players, navigation]);
+    navigation.navigate('Race', { stageKey: selectedStage.id, players, gameSettings });
+  }, [selectedStage, players, navigation, gameSettings]);
 
   useKeyboardShortcuts(
     (e) => {
@@ -168,9 +189,9 @@ export default function StageSelectionScreen({ navigation, route }) {
       }
       if (modalVisible) return;
       const num = parseInt(e.key, 10);
-      if (num >= 1 && num <= STAGES_LIST.length) {
+      if (num >= 1 && num <= activeStagesList.length) {
         e.preventDefault();
-        setSelectedStage(STAGES_LIST[num - 1]);
+        setSelectedStage(activeStagesList[num - 1]);
       } else if (e.key === 'Enter' && selectedStage && players.length >= 2) {
         e.preventDefault();
         handleStartRace();
@@ -186,7 +207,9 @@ export default function StageSelectionScreen({ navigation, route }) {
   const previewWidth = Math.min(width - 88, 360);
   const previewHeight = 110;
   const canStart = Boolean(selectedStage) && players.length >= 2;
-  const infoStageFull = infoStage ? STAGES[infoStage.id] : null;
+  const infoStageFull = infoStage
+    ? resolveStageConfig(infoStage.id, STAGES[infoStage.id], gameSettings)
+    : null;
 
   return (
     <View style={styles.container}>
@@ -206,7 +229,9 @@ export default function StageSelectionScreen({ navigation, route }) {
             text={`${String(players.length).padStart(2, '0')} COUREURS ENGAGÉS`}
             color={COLORS.yellow}
           />
-          <Text style={styles.headerCountHint}>04 ÉTAPES DISPONIBLES</Text>
+          <Text style={styles.headerCountHint}>
+            {String(activeStagesList.length).padStart(2, '0')} ÉTAPES DISPONIBLES
+          </Text>
         </View>
       </BroadcastHeader>
 
@@ -214,7 +239,7 @@ export default function StageSelectionScreen({ navigation, route }) {
       <View style={styles.listWrapper}>
         <FlatList
           key={`stages-${numColumns}`}
-          data={STAGES_LIST}
+          data={activeStagesList}
           numColumns={numColumns}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
@@ -222,10 +247,10 @@ export default function StageSelectionScreen({ navigation, route }) {
           showsVerticalScrollIndicator={false}
           renderItem={({ item }) => {
             const isSelected = selectedStage?.id === item.id;
-            const stageObj = STAGES[item.id];
-            const duration = getEstimatedDuration(item.id);
-            const levels = getLevelCount(item.id);
-            const ravitos = getRavitoCount(item.id);
+            const stageObj = resolveStageConfig(item.id, STAGES[item.id], gameSettings);
+            const duration = getEstimatedDuration(stageObj);
+            const levels = getLevelCount(stageObj);
+            const ravitos = getRavitoCount(stageObj);
             const ink = getInkForColor(item.color);
 
             return (
@@ -421,21 +446,21 @@ export default function StageSelectionScreen({ navigation, route }) {
                   <View style={[styles.statsRow, { marginBottom: 16 }]}>
                     <View style={styles.statItem}>
                       <Text style={[styles.statValue, { color: infoStage.color }]}>
-                        {String(getLevelCount(infoStage.id)).padStart(2, '0')}
+                        {String(getLevelCount(infoStageFull)).padStart(2, '0')}
                       </Text>
                       <Text style={styles.statLabel}>NIVEAUX</Text>
                     </View>
                     <View style={styles.statDivider} />
                     <View style={styles.statItem}>
                       <Text style={[styles.statValue, { color: infoStage.color }]}>
-                        {getEstimatedDuration(infoStage.id)}
+                        {getEstimatedDuration(infoStageFull)}
                       </Text>
                       <Text style={styles.statLabel}>ESTIMÉ</Text>
                     </View>
                     <View style={styles.statDivider} />
                     <View style={styles.statItem}>
                       <Text style={[styles.statValue, { color: infoStage.color }]}>
-                        {String(getRavitoCount(infoStage.id)).padStart(2, '0')}
+                        {String(getRavitoCount(infoStageFull)).padStart(2, '0')}
                       </Text>
                       <Text style={styles.statLabel}>RAVITOS</Text>
                     </View>

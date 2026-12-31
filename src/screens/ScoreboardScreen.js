@@ -22,6 +22,8 @@ import {
   formatRaceDate,
 } from '../utils/scoreboardLogic';
 import { fetchScoreboardData } from '../utils/supabaseService';
+import { DEFAULT_GAME_SETTINGS, formatPointsScaleLegend } from '../utils/gameConfig';
+import { fetchGameSettings } from '../utils/adminService';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
 import {
@@ -57,11 +59,18 @@ export default function ScoreboardScreen({ navigation, route }) {
   const [errorMsg, setErrorMsg] = useState(null);
   const [expandedRaceIds, setExpandedRaceIds] = useState({});
   const [selectedRider, setSelectedRider] = useState(null);
+  const [gameSettings, setGameSettings] = useState(DEFAULT_GAME_SETTINGS);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
-    const res = await fetchScoreboardData();
+    const [res, settingsRes] = await Promise.all([
+      fetchScoreboardData(),
+      fetchGameSettings(),
+    ]);
+    if (settingsRes?.settings) {
+      setGameSettings(settingsRes.settings);
+    }
     if (res.error) {
       setErrorMsg(res.error);
     } else {
@@ -387,7 +396,7 @@ export default function ScoreboardScreen({ navigation, route }) {
 
                 <View style={styles.legendBox}>
                   <Text style={styles.legendText}>
-                    BARÈME : 1ER = 10 PTS • 2E = 6 PTS • 3E = 4 PTS • 4E = 3 PTS • 5E = 2 PTS • FINISSEUR = 1 PT
+                    {formatPointsScaleLegend(gameSettings.points_by_rank)}
                   </Text>
                 </View>
               </View>

@@ -318,12 +318,34 @@ export async function saveCompletedRace({
   ranking = [],
   eliminated = [],
   allPlayers = [],
+  pointsByRank = null,
 }) {
   if (!isSupabaseConfigured() || !supabase) {
     return { saved: false, offline: true, error: 'Supabase non configuré.' };
   }
 
-  const rows = buildRaceResultRows({ ranking, eliminated, allPlayers });
+  let effectivePoints = pointsByRank;
+  if (!effectivePoints) {
+    try {
+      const { data: settingsRow } = await supabase
+        .from('game_settings')
+        .select('points_by_rank')
+        .eq('id', 1)
+        .maybeSingle();
+      if (settingsRow?.points_by_rank) {
+        effectivePoints = settingsRow.points_by_rank;
+      }
+    } catch {
+      // Fallback to default POINTS_BY_RANK
+    }
+  }
+
+  const rows = buildRaceResultRows({
+    ranking,
+    eliminated,
+    allPlayers,
+    pointsByRank: effectivePoints,
+  });
   if (rows.length === 0) {
     return { saved: false, error: 'Aucun coureur à enregistrer.' };
   }

@@ -12,12 +12,19 @@ export const POINTS_BY_RANK = {
 
 /**
  * Computes Classics Series points for a race result.
+ * Uses optional custom pointsByRank from game_settings, falling back to POINTS_BY_RANK.
  * 1st: 10, 2nd: 6, 3rd: 4, 4th: 3, 5th: 2, 6th+: 1, DNF/DOPÉ: 0.
  */
-export function computeResultPoints({ status, rank }) {
+export function computeResultPoints({ status, rank }, pointsByRank = null) {
   if (status !== 'finished') return 0;
   const r = Number(rank);
   if (!Number.isInteger(r) || r < 1) return 0;
+  if (pointsByRank && typeof pointsByRank === 'object') {
+    const specific = pointsByRank[String(r)] ?? pointsByRank[r];
+    if (Number.isFinite(Number(specific))) return Math.max(0, Math.floor(Number(specific)));
+    const fallback = pointsByRank.default;
+    if (Number.isFinite(Number(fallback))) return Math.max(0, Math.floor(Number(fallback)));
+  }
   return POINTS_BY_RANK[r] ?? 1;
 }
 
@@ -31,7 +38,7 @@ export function normalizeProfileName(name) {
 /**
  * Builds the normalized list of race result entries from Podium / GameScreen data.
  */
-export function buildRaceResultRows({ ranking = [], eliminated = [], allPlayers = [] }) {
+export function buildRaceResultRows({ ranking = [], eliminated = [], allPlayers = [], pointsByRank = null }) {
   const playerById = new Map((allPlayers || []).map((p) => [p.id, p]));
   const rows = [];
   const seenIds = new Set();
@@ -52,7 +59,7 @@ export function buildRaceResultRows({ ranking = [], eliminated = [], allPlayers 
       rank,
       status: 'finished',
       levelReached: Math.max(1, Math.min(30, Math.floor(Number(full.lvl) || 1))),
-      points: computeResultPoints({ status: 'finished', rank }),
+      points: computeResultPoints({ status: 'finished', rank }, pointsByRank),
     });
   });
 

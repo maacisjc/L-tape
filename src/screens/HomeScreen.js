@@ -20,6 +20,8 @@ import logoImg from '../../assets/logo-etape.jpeg';
 import { STAGES, STAGES_LIST } from '../data/StagesData';
 import { loadActiveRace, clearActiveRace } from '../utils/storage';
 import { formatGlobalTime } from '../utils/gameLogic';
+import { DEFAULT_GAME_SETTINGS } from '../utils/gameConfig';
+import { fetchGameSettings, subscribeGameSettings } from '../utils/adminService';
 import { usePwaInstall } from '../utils/pwa';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
@@ -56,6 +58,7 @@ export default function HomeScreen({ navigation }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [savedRace, setSavedRace] = useState(null);
   const [iosGuideExpanded, setIosGuideExpanded] = useState(false);
+  const [gameSettings, setGameSettings] = useState(DEFAULT_GAME_SETTINGS);
 
   const useNativeDriver = Platform.OS !== 'web';
   const logoOpacity = useRef(new Animated.Value(1)).current;
@@ -94,9 +97,19 @@ export default function HomeScreen({ navigation }) {
           setSavedRace(race && STAGES[race.stageKey] ? race : null);
         }
       });
+
+      fetchGameSettings().then(({ settings }) => {
+        if (mounted && settings) {
+          setGameSettings(settings);
+        }
+      });
     }
+    const unsubSettings = subscribeGameSettings((nextSettings) => {
+      if (mounted && nextSettings) setGameSettings(nextSettings);
+    });
     return () => {
       mounted = false;
+      unsubSettings();
     };
   }, [isFocused, bikeMoveX, ghostBikeOpacity, logoOpacity]);
 
@@ -135,7 +148,12 @@ export default function HomeScreen({ navigation }) {
 
   useKeyboardShortcuts(
     (e) => {
-      if (e.key === 'Enter' && !isPlaying) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        navigation.navigate('Admin');
+        return;
+      }
+      if (e.key === 'Enter' && !isPlaying && !gameSettings.maintenance_mode) {
         e.preventDefault();
         handlePressPlay();
       }
@@ -176,6 +194,45 @@ export default function HomeScreen({ navigation }) {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
+        {/* BANNIÈRE ANNONCE GLOBALE (DIRECTION DE COURSE) */}
+        {gameSettings.global_banner_active && Boolean(gameSettings.global_banner_text) && (
+          <View
+            style={[
+              styles.globalBanner,
+              {
+                width: posterWidth,
+                backgroundColor: gameSettings.global_banner_color || COLORS.yellow,
+              },
+            ]}
+          >
+            <SectorBadge
+              type="bolt"
+              size={20}
+              bgColor={getInkForColor(gameSettings.global_banner_color) === COLORS.white ? 'rgba(0,0,0,0.28)' : COLORS.ink}
+              inkColor={gameSettings.global_banner_color || COLORS.yellow}
+            />
+            <Text
+              style={[
+                styles.globalBannerText,
+                { color: getInkForColor(gameSettings.global_banner_color) },
+              ]}
+            >
+              {gameSettings.global_banner_text}
+            </Text>
+          </View>
+        )}
+
+        {/* BANDEAU MODE MAINTENANCE */}
+        {gameSettings.maintenance_mode && (
+          <View style={[styles.maintenanceBanner, { width: posterWidth }]}>
+            <Text style={styles.maintenanceEyebrow}>DIRECTION DE COURSE • PAUSE TECHNIQUE</Text>
+            <Text style={styles.maintenanceText}>
+              {gameSettings.maintenance_message ||
+                'Les départs sont temporairement suspendus par la Direction de Course.'}
+            </Text>
+          </View>
+        )}
+
         {/* CARTE POSTER FLANDERS CLASSICS (2 colonnes sur Desktop/Tablette large, vertical sur Mobile) */}
         <View style={[styles.posterCard, { width: posterWidth }]}>
           {/* Bande haute jaune + badge monogramme coin droit */}
@@ -268,11 +325,17 @@ export default function HomeScreen({ navigation }) {
               </View>
 
               {/* CTA Principal JOUER + Tableau des scores */}
-              <Animated.View style={{ transform: [{ scale: isPlaying ? 1 : pulseAnim }] }}>
+              <Animated.View style={{ transform: [{ scale: isPlaying || gameSettings.maintenance_mode ? 1 : pulseAnim }] }}>
                 <FlandersButton
-                  label={isPlaying ? 'DÉPART EN COURS...' : 'LANCER UNE COURSE  →'}
+                  label={
+                    gameSettings.maintenance_mode
+                      ? 'DÉPARTS SUSPENDUS'
+                      : isPlaying
+                        ? 'DÉPART EN COURS...'
+                        : 'LANCER UNE COURSE  →'
+                  }
                   onPress={handlePressPlay}
-                  disabled={isPlaying}
+                  disabled={isPlaying || gameSettings.maintenance_mode}
                   bgColor={COLORS.yellow}
                   style={styles.playCta}
                   textStyle={styles.playCtaText}
@@ -388,9 +451,19 @@ export default function HomeScreen({ navigation }) {
           </View>
         )}
 
-        <Text style={styles.footerVersion}>
-          L'ÉTAPE • v2.8 • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
-        </Text>
+        <View style={styles.footerRow}>
+          <Text style={styles.footerVersion}>
+            L'ÉTAPE • v2.9 • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
+          </Text>
+          <TouchableOpacity
+            onPress={() => navigation.navigate('Admin')}
+            style={styles.adminEntryBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Ouvrir la console d'administration Direction de Course"
+          >
+            <Text style={styles.adminEntryText}>⚙ DIRECTION DE COURSE</Text>
+          </TouchableOpacity>
+        </View>
       </ScrollView>
     </View>
   );
@@ -671,12 +744,68 @@ const styles = StyleSheet.create({
     padding: 10,
     ...SHAPES.badge,
   },
+  globalBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    ...SHAPES.tile,
+  },
+  globalBannerText: {
+    flex: 1,
+    fontFamily: FONTS.display,
+    fontSize: 13,
+    fontWeight: '900',
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
+  },
+  maintenanceBanner: {
+    backgroundColor: '#240B0E',
+    borderWidth: 1,
+    borderColor: COLORS.red,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 3,
+    ...SHAPES.tile,
+  },
+  maintenanceEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.red,
+    fontSize: 9,
+    letterSpacing: 1,
+  },
+  maintenanceText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textPrimary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  footerRow: {
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 4,
+  },
   footerVersion: {
     fontFamily: FONTS.mono,
     color: COLORS.textMuted,
     fontSize: 10,
     letterSpacing: 2,
-    marginTop: 4,
     textAlign: 'center',
+  },
+  adminEntryBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.bgDeep,
+    ...SHAPES.badge,
+  },
+  adminEntryText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 1.4,
   },
 });

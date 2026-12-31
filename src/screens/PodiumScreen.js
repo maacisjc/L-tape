@@ -1,95 +1,139 @@
-import React, { useEffect, useRef } from 'react';
+// src/screens/PodiumScreen.js
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
   StatusBar,
-  Dimensions,
   ScrollView,
   Image,
   Animated,
+  Modal,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { clearActiveRace } from '../utils/storage';
+import { formatGlobalTime } from '../utils/gameLogic';
+import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
+import {
+  FlandersMonogram,
+  CobbleRibbon,
+  SectorBadge,
+  MetaPill,
+  FlandersButton,
+} from '../components/FlandersUI';
 
-const { width: SW, height: SH } = Dimensions.get('window');
+// Confettis aux 5 couleurs exactes Flanders Classics
+const CONFETTI_COLORS = [
+  COLORS.yellow,
+  COLORS.red,
+  COLORS.cyan,
+  COLORS.orange,
+  COLORS.purpleBright,
+  COLORS.white,
+];
+const CONFETTI_COUNT = 34;
 
-// Confettis avec animation de chute
-const AnimatedConfetti = () => {
-  const pieces = [...Array(40)].map((_, i) => {
-    const x = useRef(new Animated.Value(Math.random() * SW)).current;
-    const y = useRef(new Animated.Value(-30 - Math.random() * 200)).current;
-    const rotate = useRef(new Animated.Value(0)).current;
-    const opacity = useRef(new Animated.Value(1)).current;
-    const colors = ['#FFD700', '#F1C40F', '#fff', '#E74C3C', '#3498DB', '#2ECC71', '#9B59B6'];
-    const color = colors[i % colors.length];
-    const size = 5 + Math.random() * 7;
-    const duration = 2000 + Math.random() * 2000;
-    const delay = Math.random() * 1500;
+const ConfettiPiece = ({ index, screenWidth, screenHeight }) => {
+  const config = useMemo(
+    () => ({
+      left: Math.random() * screenWidth,
+      startY: -30 - Math.random() * 180,
+      color: CONFETTI_COLORS[index % CONFETTI_COLORS.length],
+      size: 6 + Math.random() * 6,
+      duration: 2400 + Math.random() * 1800,
+      delay: Math.random() * 1400,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [index]
+  );
 
-    useEffect(() => {
-      Animated.loop(
-        Animated.parallel([
-          Animated.sequence([
-            Animated.delay(delay),
-            Animated.timing(y, { toValue: SH + 40, duration, useNativeDriver: true }),
-          ]),
-          Animated.sequence([
-            Animated.delay(delay),
-            Animated.timing(rotate, { toValue: 1, duration, useNativeDriver: true }),
-          ]),
-        ])
-      ).start();
-    }, []);
+  const y = useRef(new Animated.Value(config.startY)).current;
+  const rotate = useRef(new Animated.Value(0)).current;
 
-    const spin = rotate.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '720deg'] });
-
-    return (
-      <Animated.View
-        key={i}
-        style={{
-          position: 'absolute',
-          width: size,
-          height: size,
-          backgroundColor: color,
-          opacity: 0.85,
-          left: x._value,
-          transform: [{ translateY: y }, { rotate: spin }],
-          borderRadius: i % 3 === 0 ? size / 2 : 1,
-        }}
-      />
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.parallel([
+        Animated.sequence([
+          Animated.delay(config.delay),
+          Animated.timing(y, {
+            toValue: screenHeight + 40,
+            duration: config.duration,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.sequence([
+          Animated.delay(config.delay),
+          Animated.timing(rotate, {
+            toValue: 1,
+            duration: config.duration,
+            useNativeDriver: true,
+          }),
+        ]),
+      ])
     );
-  });
+    loop.start();
+    return () => loop.stop();
+  }, [config.delay, config.duration, rotate, screenHeight, y]);
 
-  return <View style={StyleSheet.absoluteFill} pointerEvents="none">{pieces}</View>;
+  const spin = rotate.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '720deg'] });
+
+  return (
+    <Animated.View
+      style={{
+        position: 'absolute',
+        width: config.size,
+        height: config.size,
+        backgroundColor: config.color,
+        opacity: 0.85,
+        left: config.left,
+        transform: [{ translateY: y }, { rotate: spin }],
+        borderRadius: 2,
+      }}
+    />
+  );
 };
 
-// Podium place avec animation d'entrée
+const AnimatedConfetti = ({ width, height }) => (
+  <View style={StyleSheet.absoluteFill} pointerEvents="none">
+    {Array.from({ length: CONFETTI_COUNT }, (_, i) => (
+      <ConfettiPiece key={i} index={i} screenWidth={width} screenHeight={height} />
+    ))}
+  </View>
+);
+
 const PodiumPlace = ({ player, rank, delay }) => {
-  const slideAnim = useRef(new Animated.Value(80)).current;
+  const slideAnim = useRef(new Animated.Value(70)).current;
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    Animated.parallel([
+    const anim = Animated.parallel([
       Animated.timing(slideAnim, {
         toValue: 0,
-        duration: 500,
+        duration: 480,
         delay,
         useNativeDriver: true,
       }),
       Animated.timing(fadeAnim, {
         toValue: 1,
-        duration: 500,
+        duration: 480,
         delay,
         useNativeDriver: true,
       }),
-    ]).start();
-  }, []);
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [delay, fadeAnim, slideAnim]);
 
-  const heights = { 1: 220, 2: 175, 3: 145 };
-  const colors = { 1: '#FFD700', 2: '#A8A9AD', 3: '#CD7F32' };
-  const labels = { 1: '🥇 1ER', 2: '🥈 2ND', 3: '🥉 3ÈME' };
+  const heights = { 1: 230, 2: 185, 3: 155 };
+  const accentColors = { 1: COLORS.yellow, 2: COLORS.white, 3: COLORS.orange };
+  const labels = { 1: '1ER', 2: '2ÈME', 3: '3ÈME' };
+  const rankCode = `0${rank}`;
 
   if (!player) return <View style={{ flex: 1 }} />;
+
+  const isFirst = rank === 1;
+  const accent = accentColors[rank];
 
   return (
     <Animated.View
@@ -97,229 +141,543 @@ const PodiumPlace = ({ player, rank, delay }) => {
         styles.podiumPlace,
         {
           height: heights[rank],
-          backgroundColor: rank === 1 ? '#1a1400' : '#0d0d0d',
-          borderColor: colors[rank],
+          backgroundColor: isFirst ? COLORS.yellow : COLORS.surface,
+          borderColor: accent,
           transform: [{ translateY: slideAnim }],
           opacity: fadeAnim,
         },
       ]}
     >
-      <View style={[styles.podiumAvatar, { borderColor: colors[rank] }]}>
+      <View style={styles.podiumRankCorner}>
+        <SectorBadge
+          type="number"
+          label={rankCode}
+          size={24}
+          bgColor={isFirst ? COLORS.ink : accent}
+          inkColor={isFirst ? COLORS.yellow : COLORS.ink}
+        />
+      </View>
+
+      <View
+        style={[
+          styles.podiumAvatar,
+          {
+            borderColor: isFirst ? COLORS.ink : accent,
+            backgroundColor: isFirst ? COLORS.ink : COLORS.bgDeep,
+          },
+        ]}
+      >
         {player.photo ? (
           <Image source={{ uri: player.photo }} style={styles.avatarImage} />
         ) : (
-          <Text style={[styles.avatarNumber, { color: colors[rank] }]}>{rank}</Text>
+          <Text style={[styles.avatarNumber, { color: isFirst ? COLORS.yellow : accent }]}>
+            {player.name.charAt(0).toUpperCase()}
+          </Text>
         )}
       </View>
-      <Text style={[styles.podiumName, { color: rank === 1 ? '#FFD700' : '#FFF' }]} numberOfLines={1}>
+
+      <Text
+        style={[styles.podiumName, { color: isFirst ? COLORS.ink : COLORS.white }]}
+        numberOfLines={1}
+      >
         {player.name}
       </Text>
-      <Text style={[styles.podiumPlaceText, { color: colors[rank] }]}>{labels[rank]}</Text>
+      <Text
+        style={[
+          styles.podiumPlaceText,
+          { color: isFirst ? COLORS.ink : accent },
+        ]}
+      >
+        {labels[rank]}
+      </Text>
     </Animated.View>
   );
 };
 
 export default function PodiumScreen({ route, navigation }) {
-  const { ranking, isGameOver } = route.params || { ranking: [], isGameOver: false };
+  const { width, height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+
+  const {
+    ranking = [],
+    eliminated = [],
+    isGameOver = false,
+    stageTitle = '',
+    globalTimer = 0,
+  } = route.params || {};
+
+  const [confirmQuitVisible, setConfirmQuitVisible] = useState(false);
 
   const titleAnim = useRef(new Animated.Value(0)).current;
-  const titleScale = useRef(new Animated.Value(0.7)).current;
+  const titleScale = useRef(new Animated.Value(0.88)).current;
 
   useEffect(() => {
-    Animated.parallel([
-      Animated.timing(titleAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
-      Animated.spring(titleScale, { toValue: 1, tension: 80, friction: 6, useNativeDriver: true }),
-    ]).start();
-  }, []);
+    const anim = Animated.parallel([
+      Animated.timing(titleAnim, { toValue: 1, duration: 500, useNativeDriver: true }),
+      Animated.spring(titleScale, { toValue: 1, tension: 80, friction: 7, useNativeDriver: true }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [titleAnim, titleScale]);
+
+  const goHome = async (clearSaved) => {
+    if (clearSaved) {
+      await clearActiveRace();
+    }
+    setConfirmQuitVisible(false);
+    navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
+  };
+
+  const handleQuitPress = () => {
+    if (isGameOver) {
+      goHome(true);
+    } else {
+      setConfirmQuitVisible(true);
+    }
+  };
 
   const topThree = ranking.slice(0, 3);
   const others = ranking.slice(3);
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" />
-      {isGameOver && <AnimatedConfetti />}
+      <StatusBar barStyle="light-content" backgroundColor={COLORS.bg} />
+      {isGameOver && <AnimatedConfetti width={width} height={height} />}
 
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      {/* Bandeau haut FLCS + ruban pavés */}
+      <View style={{ paddingTop: insets.top, backgroundColor: COLORS.bgDeep }}>
+        <CobbleRibbon
+          color={isGameOver ? COLORS.yellow : COLORS.cyan}
+          bgColor={COLORS.bgDeep}
+          rows={2}
+          cellSize={12}
+          width={Math.max(width, 600)}
+        />
+        <View style={styles.cornerMonogram}>
+          <FlandersMonogram size={22} color={COLORS.yellow} />
+        </View>
+      </View>
 
-        {/* TITRE */}
-        <Animated.View style={{ opacity: titleAnim, transform: [{ scale: titleScale }], alignItems: 'center', marginBottom: 30 }}>
-          {isGameOver ? (
-            <>
-              <Text style={{ fontSize: 52, marginBottom: 4 }}>🏆</Text>
-              <Text style={styles.podiumTitle}>RÉSULTATS</Text>
-              <Text style={[styles.podiumTitle, { color: '#FFD700' }]}>FINAUX</Text>
-            </>
-          ) : (
-            <>
-              <Text style={{ fontSize: 36, marginBottom: 4 }}>📊</Text>
-              <Text style={[styles.podiumTitle, { color: '#aaa' }]}>CLASSEMENT</Text>
-              <Text style={[styles.podiumTitle, { color: '#fff' }]}>EN COURS</Text>
-            </>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.contentColumn}>
+          {/* TITRE BROADCAST */}
+          <Animated.View
+            style={[
+              styles.titleHeader,
+              { opacity: titleAnim, transform: [{ scale: titleScale }] },
+            ]}
+          >
+            <View
+              style={[
+                styles.verticalRule,
+                { backgroundColor: isGameOver ? COLORS.yellow : COLORS.cyan },
+              ]}
+            />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={[
+                  styles.eyebrow,
+                  { color: isGameOver ? COLORS.yellow : COLORS.cyan },
+                ]}
+              >
+                {isGameOver ? 'CLASSIFICATION OFFICIELLE' : 'CLASSEMENT PROVISOIRE'}
+              </Text>
+              <Text style={styles.podiumTitle}>
+                {isGameOver ? 'RÉSULTATS FINAUX' : 'CLASSEMENT EN COURS'}
+              </Text>
+              {(stageTitle || globalTimer > 0) && (
+                <View style={styles.metaRow}>
+                  {stageTitle ? <MetaPill text={stageTitle} color={COLORS.yellow} /> : null}
+                  {globalTimer > 0 ? (
+                    <MetaPill text={`⏱ ${formatGlobalTime(globalTimer)}`} color={COLORS.cyan} />
+                  ) : null}
+                </View>
+              )}
+            </View>
+          </Animated.View>
+
+          {/* PODIUM */}
+          {topThree.length > 0 && (
+            <View style={styles.podiumStage}>
+              <PodiumPlace player={topThree[1]} rank={2} delay={180} />
+              <PodiumPlace player={topThree[0]} rank={1} delay={0} />
+              <PodiumPlace player={topThree[2]} rank={3} delay={340} />
+            </View>
           )}
-        </Animated.View>
 
-        {/* PODIUM */}
-        {topThree.length > 0 && (
-          <View style={styles.podiumStage}>
-            <PodiumPlace player={topThree[1]} rank={2} delay={200} />
-            <PodiumPlace player={topThree[0]} rank={1} delay={0} />
-            <PodiumPlace player={topThree[2]} rank={3} delay={400} />
-          </View>
-        )}
-
-        {/* RESTE DU PELOTON */}
-        {others.length > 0 && (
-          <View style={styles.othersContainer}>
-            <Text style={styles.othersTitle}>RESTE DU PELOTON</Text>
-            {others.map((player, idx) => (
-              <View key={player.id} style={styles.otherCard}>
-                <Text style={styles.otherPosition}>#{idx + 4}</Text>
-                {player.photo ? (
-                  <Image source={{ uri: player.photo }} style={styles.otherAvatar} />
-                ) : (
-                  <View style={styles.otherAvatarPlaceholder}>
-                    <Text style={styles.otherAvatarText}>{player.name.charAt(0).toUpperCase()}</Text>
-                  </View>
-                )}
-                <Text style={styles.otherName}>{player.name}</Text>
+          {/* RESTE DU PELOTON */}
+          {others.length > 0 && (
+            <View style={styles.othersContainer}>
+              <View style={styles.sectionHeaderRow}>
+                <SectorBadge type="cobble" size={18} bgColor={COLORS.yellow} />
+                <Text style={styles.othersTitle}>RESTE DU PELOTON</Text>
               </View>
-            ))}
-          </View>
-        )}
+              {others.map((player, idx) => (
+                <View key={player.id} style={styles.otherCard}>
+                  <SectorBadge
+                    type="number"
+                    label={String(idx + 4).padStart(2, '0')}
+                    size={28}
+                    bgColor={COLORS.surfaceElevated}
+                    inkColor={COLORS.white}
+                  />
+                  {player.photo ? (
+                    <Image source={{ uri: player.photo }} style={styles.otherAvatar} />
+                  ) : (
+                    <View style={styles.otherAvatarPlaceholder}>
+                      <Text style={styles.otherAvatarText}>
+                        {player.name.charAt(0).toUpperCase()}
+                      </Text>
+                    </View>
+                  )}
+                  <Text style={styles.otherName} numberOfLines={1}>
+                    {player.name}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          )}
 
-        {ranking.length === 0 && (
-          <Text style={styles.emptyText}>Aucun coureur classé pour l'instant</Text>
-        )}
+          {/* ABANDONS / DISQUALIFIÉS */}
+          {eliminated.length > 0 && (
+            <View style={[styles.othersContainer, { marginTop: 22 }]}>
+              <View style={styles.sectionHeaderRow}>
+                <SectorBadge type="bolt" size={18} bgColor={COLORS.purple} />
+                <Text style={styles.othersTitle}>ABANDONS & DISQUALIFIÉS</Text>
+              </View>
+              {eliminated.map((player) => (
+                <View
+                  key={player.id}
+                  style={[
+                    styles.otherCard,
+                    { borderColor: player.dope ? COLORS.purple : COLORS.border },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.elimPill,
+                      { backgroundColor: player.dope ? COLORS.purple : COLORS.surfaceElevated },
+                    ]}
+                  >
+                    <Text style={styles.elimTag}>{player.dope ? 'DOPÉ' : 'DNF'}</Text>
+                  </View>
+                  {player.photo ? (
+                    <Image source={{ uri: player.photo }} style={styles.otherAvatar} />
+                  ) : (
+                    <View style={styles.otherAvatarPlaceholder}>
+                      <Text style={[styles.otherAvatarText, { color: COLORS.textMuted }]}>
+                        {player.name.charAt(0).toUpperCase()}
+                      </Text>
+                    </View>
+                  )}
+                  <Text style={[styles.otherName, { color: COLORS.textSecondary }]} numberOfLines={1}>
+                    {player.name}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {ranking.length === 0 && eliminated.length === 0 && (
+            <View style={styles.emptyCard}>
+              <SectorBadge type="finish" size={32} bgColor={COLORS.yellow} style={{ marginBottom: 10 }} />
+              <Text style={styles.emptyText}>Aucun coureur classé pour l'instant</Text>
+            </View>
+          )}
+        </View>
       </ScrollView>
 
       {/* BOUTONS */}
-      <View style={styles.buttonContainer}>
-        {!isGameOver && (
-          <TouchableOpacity style={styles.resumeButton} onPress={() => navigation.goBack()}>
-            <Text style={styles.resumeButtonText}>⬅ RETOURNER À LA COURSE</Text>
-          </TouchableOpacity>
-        )}
-        <TouchableOpacity
-          style={[styles.homeButton, !isGameOver && styles.homeButtonSecondary]}
-          onPress={() => navigation.popToTop()}
-        >
-          <Text style={styles.homeButtonText}>
-            {isGameOver ? '🏠 MENU PRINCIPAL' : '✖ QUITTER LA PARTIE'}
-          </Text>
-        </TouchableOpacity>
+      <View style={[styles.footerOuter, { paddingBottom: Math.max(insets.bottom + 12, 18) }]}>
+        <View style={styles.footerInner}>
+          {!isGameOver && (
+            <FlandersButton
+              label="←  RETOURNER À LA COURSE"
+              onPress={() => navigation.goBack()}
+              bgColor={COLORS.yellow}
+            />
+          )}
+          <FlandersButton
+            label={isGameOver ? 'MENU PRINCIPAL  →' : '✖  QUITTER LA PARTIE'}
+            onPress={handleQuitPress}
+            bgColor={isGameOver ? COLORS.yellow : COLORS.surface}
+            variant={isGameOver ? 'solid' : 'ghost'}
+          />
+        </View>
       </View>
+
+      {/* MODAL CONFIRMATION QUITTER */}
+      <Modal
+        visible={confirmQuitVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setConfirmQuitVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalBox}>
+            <Text style={styles.modalEyebrow}>DIRECTION DE COURSE</Text>
+            <Text style={styles.modalTitle}>QUITTER LA PARTIE ?</Text>
+            <Text style={styles.modalDesc}>
+              La course n'est pas terminée. Veux-tu sauvegarder pour la reprendre plus tard ou l'abandonner ?
+            </Text>
+            <View style={{ gap: 8 }}>
+              <FlandersButton
+                label="ANNULER"
+                bgColor={COLORS.yellow}
+                onPress={() => setConfirmQuitVisible(false)}
+              />
+              <FlandersButton
+                label="SAUVEGARDER & MENU"
+                variant="outline"
+                bgColor={COLORS.cyan}
+                onPress={() => goHome(false)}
+              />
+              <FlandersButton
+                label="✖  ABANDONNER"
+                bgColor={COLORS.red}
+                onPress={() => goHome(true)}
+              />
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#050505' },
+  container: { flex: 1, backgroundColor: COLORS.bg },
+  cornerMonogram: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    backgroundColor: COLORS.bgDeep,
+    borderLeftWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    ...SHAPES.cornerBadge,
+    zIndex: 5,
+  },
   scrollContent: {
-    paddingTop: 56,
     paddingHorizontal: 20,
-    paddingBottom: 30,
+    paddingTop: 22,
+    paddingBottom: 32,
+  },
+  contentColumn: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+  },
+  titleHeader: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 14,
+    marginBottom: 28,
+  },
+  verticalRule: { width: 3 },
+  eyebrow: {
+    fontFamily: FONTS.pixel,
+    fontSize: 10,
+    letterSpacing: 1.4,
+    marginBottom: 4,
   },
   podiumTitle: {
-    fontSize: 28,
+    fontFamily: FONTS.display,
+    fontSize: 30,
     fontWeight: '900',
-    color: '#FFF',
-    textAlign: 'center',
-    fontStyle: 'italic',
-    letterSpacing: 3,
-    lineHeight: 34,
+    color: COLORS.white,
+    letterSpacing: -0.4,
+    lineHeight: 33,
   },
+  metaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 10,
+  },
+
   podiumStage: {
     flexDirection: 'row',
     justifyContent: 'center',
     alignItems: 'flex-end',
-    marginBottom: 40,
-    gap: 6,
+    marginBottom: 32,
+    gap: 10,
   },
   podiumPlace: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'flex-end',
-    borderRadius: 14,
-    padding: 10,
+    padding: 12,
     borderWidth: 1.5,
+    position: 'relative',
+    ...SHAPES.card,
+  },
+  podiumRankCorner: {
+    position: 'absolute',
+    top: 10,
+    left: 10,
   },
   podiumAvatar: {
     width: 58,
     height: 58,
-    borderRadius: 29,
-    backgroundColor: '#1a1a1a',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 8,
+    marginBottom: 10,
     overflow: 'hidden',
     borderWidth: 2,
+    ...SHAPES.tile,
   },
   avatarImage: { width: '100%', height: '100%' },
-  avatarNumber: { fontSize: 22, fontWeight: '900' },
+  avatarNumber: { fontFamily: FONTS.display, fontSize: 22, fontWeight: '900' },
   podiumName: {
+    fontFamily: FONTS.display,
     fontWeight: '900',
     fontSize: 13,
     textAlign: 'center',
     marginBottom: 4,
     textTransform: 'uppercase',
   },
-  podiumPlaceText: { fontSize: 14, fontWeight: '900', fontStyle: 'italic' },
+  podiumPlaceText: {
+    fontFamily: FONTS.pixel,
+    fontSize: 11,
+    letterSpacing: 1,
+  },
 
-  othersContainer: { marginTop: 10 },
+  othersContainer: { marginTop: 8 },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
   othersTitle: {
-    color: '#444',
-    fontSize: 12,
-    fontWeight: '900',
-    letterSpacing: 4,
-    marginBottom: 12,
-    textTransform: 'uppercase',
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1.8,
   },
   otherCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#0d0d0d',
-    padding: 12,
-    borderRadius: 12,
+    backgroundColor: COLORS.surface,
+    padding: 11,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#1a1a1a',
+    borderColor: COLORS.border,
+    gap: 12,
+    ...SHAPES.tile,
   },
-  otherPosition: { color: '#555', fontSize: 15, fontWeight: '900', width: 38 },
-  otherAvatar: { width: 34, height: 34, borderRadius: 17, marginRight: 12 },
+  elimPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 2,
+    minWidth: 48,
+    alignItems: 'center',
+  },
+  elimTag: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  otherAvatar: { width: 34, height: 34, ...SHAPES.badge },
   otherAvatarPlaceholder: {
-    width: 34, height: 34, borderRadius: 17,
-    backgroundColor: '#1a1a1a',
-    justifyContent: 'center', alignItems: 'center',
-    marginRight: 12,
+    width: 34,
+    height: 34,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...SHAPES.badge,
   },
-  otherAvatarText: { color: '#FFD700', fontWeight: 'bold', fontSize: 13 },
-  otherName: { flex: 1, color: '#ccc', fontSize: 14, fontWeight: 'bold', textTransform: 'uppercase' },
+  otherAvatarText: {
+    fontFamily: FONTS.display,
+    color: COLORS.yellow,
+    fontWeight: '900',
+    fontSize: 14,
+  },
+  otherName: {
+    fontFamily: FONTS.display,
+    flex: 1,
+    color: COLORS.white,
+    fontSize: 15,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+  },
 
-  emptyText: { color: '#333', textAlign: 'center', fontSize: 15, fontStyle: 'italic', marginTop: 80 },
+  emptyCard: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 28,
+    alignItems: 'center',
+    marginTop: 20,
+    ...SHAPES.card,
+  },
+  emptyText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    fontSize: 14,
+  },
 
-  buttonContainer: {
-    padding: 20,
-    backgroundColor: '#080808',
+  footerOuter: {
+    paddingTop: 14,
+    paddingHorizontal: 20,
+    backgroundColor: COLORS.bg,
     borderTopWidth: 1,
-    borderTopColor: '#111',
+    borderTopColor: COLORS.border,
+  },
+  footerInner: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
     gap: 10,
   },
-  resumeButton: {
-    backgroundColor: '#FFD700',
-    paddingVertical: 16,
-    borderRadius: 14,
+
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.9)',
+    justifyContent: 'center',
     alignItems: 'center',
+    padding: 20,
   },
-  resumeButtonText: { color: '#000', fontWeight: '900', fontSize: 15, letterSpacing: 1 },
-  homeButton: {
-    backgroundColor: '#111',
-    paddingVertical: 14,
-    borderRadius: 14,
+  modalBox: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: COLORS.surface,
+    padding: 22,
     borderWidth: 1,
-    borderColor: '#222',
-    alignItems: 'center',
+    borderColor: COLORS.borderStrong,
+    ...SHAPES.cardLg,
   },
-  homeButtonSecondary: { backgroundColor: '#0a0a0a', borderColor: '#1a1a1a' },
-  homeButtonText: { color: '#666', fontWeight: '900', fontSize: 13, letterSpacing: 2 },
+  modalEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.yellow,
+    fontSize: 10,
+    letterSpacing: 1.2,
+    marginBottom: 4,
+  },
+  modalTitle: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 20,
+    fontWeight: '900',
+    marginBottom: 8,
+  },
+  modalDesc: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    marginBottom: 18,
+  },
 });

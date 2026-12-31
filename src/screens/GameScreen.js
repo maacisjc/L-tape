@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+// src/screens/GameScreen.js
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,467 +8,684 @@ import {
   TouchableOpacity,
   StatusBar,
   Modal,
-  Dimensions,
   Image,
   Animated,
   ScrollView,
-  LayoutAnimation,
-  UIManager,
-  Platform,
+  AppState,
+  useWindowDimensions,
 } from 'react-native';
-
-if (Platform.OS === 'android') {
-  if (UIManager.setLayoutAnimationEnabledExperimental) {
-    UIManager.setLayoutAnimationEnabledExperimental(true);
-  }
-}
-import Svg, { Polyline, Defs, LinearGradient, Stop, Path } from 'react-native-svg';
+import { useIsFocused } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useKeepAwake } from 'expo-keep-awake';
+import Svg, { Polyline, Defs, LinearGradient, Stop, Path, Line, Rect } from 'react-native-svg';
 import { STAGES } from '../data/StagesData';
+import {
+  PIF_PAF_DURATION,
+  createInitialRaceState,
+  tickRaceState,
+  pressPlayer,
+  vomiPlayer,
+  revivePlayer,
+  completePifPafRanking,
+  getPositions,
+  getPlayersAtPifPaf,
+  isRaceOver,
+  areAllEliminated,
+  formatTime,
+  formatGlobalTime,
+} from '../utils/gameLogic';
+import { saveActiveRace, clearActiveRace } from '../utils/storage';
+import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
+import {
+  SectorBadge,
+  CobbleRibbon,
+  FlandersButton,
+} from '../components/FlandersUI';
 
-const { width: SW, height: SH } = Dimensions.get('window');
-const CH = 200;
+const CH = 185;
+const CHART_PAD_X = 18;
+const MAX_RACE_WIDTH = 940;
 
 export default function GameScreen({ route, navigation }) {
-  const { players: initP = [], stageKey } = route.params || {};
+  useKeepAwake();
 
-  const currentStage = STAGES[stageKey];
+  const { width: SW, height: SH } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
 
-  if (!currentStage) {
-    return (
-      <View style={s.container}>
-        <Text style={{ color: 'white', textAlign: 'center', marginTop: 100 }}>Erreur: Étape introuvable</Text>
-      </View>
-    );
-  }
+  const { players: initP = [], stageKey, restoredRace = null } = route.params || {};
+  const currentStage = STAGES[stageKey] || null;
 
-  const stageData = currentStage.data || {};
-  const stageHeights = currentStage.heights || {};
+  // --- ÉTAT PRINCIPAL DE LA COURSE ---
+  const [raceState, setRaceState] = useState(() => {
+    if (restoredRace && restoredRace.stageKey === stageKey && Array.isArray(restoredRace.ps)) {
+      return restoredRace;
+    }
+    return createInitialRaceState(initP, stageKey, currentStage);
+  });
 
-  const allHeights = Object.values(stageHeights);
-  const maxHeight = Math.max(...allHeights, 100);
-  const STAGE_LENGTH = Object.keys(stageHeights).length > 0 ? Object.keys(stageHeights).length : 20;
+  const raceRef = useRef(raceState);
+  const commitState = useCallback((nextState) => {
+    raceRef.current = nextState;
+    setRaceState(nextState);
+  }, []);
 
-  const PADDING_TOP = 50;
-  const PADDING_BOTTOM = 15;
-  const DRAWING_HEIGHT = CH - PADDING_TOP - PADDING_BOTTOM;
-  const scaleFactor = DRAWING_HEIGHT / maxHeight;
-  const getY = (h) => CH - PADDING_BOTTOM - ((h || 0) * scaleFactor);
-
-  const step = (SW * 0.92) / (STAGE_LENGTH - 1);
-
-  const linePoints = [...Array(STAGE_LENGTH)]
-    .map((_, i) => {
-      const h = stageHeights[i + 1] || 0;
-      return `${i * step},${getY(h)}`;
-    })
-    .join(' ');
-
-  const fillPoints = `${linePoints} ${(STAGE_LENGTH - 1) * step},${CH} 0,${CH}`;
-
-  // --- CALCUL TAILLE CARTES ---
-  const GAREA_H = 340;
-  const AVAILABLE_HEIGHT = SH - GAREA_H;
-  const pCount = Math.max(3, initP.length);
-  const rows = Math.ceil(pCount / 3);
-  const dynamicCardHeight = Math.min(130, Math.max(55, (AVAILABLE_HEIGHT / rows) - 10));
-
-  // --- ÉTATS DU JEU ---
-  const [globalTimer, setGlobalTimer] = useState(0);
+  // --- ÉTATS UI & MODALS ---
   const [paused, setPaused] = useState(false);
+  const [ravitoLevel, setRavitoLevel] = useState(null);
+  const [sprintAlertPlayer, setSprintAlertPlayer] = useState(null);
+  const [puncturePlayer, setPuncturePlayer] = useState(null);
+  const [showPifPafRanking, setShowPifPafRanking] = useState(false);
+  const [pifPafRanking, setPifPafRanking] = useState([]);
+  const [showQuitConfirm, setShowQuitConfirm] = useState(false);
 
-  const [ps, setPs] = useState(
-    initP.map((p, i) => ({
-      ...p,
-      lvl: 1,
-      t: stageData[1]?.t ?? 300,
-      n: i + 1,
-      f: false,
-      dnf: false,
-      dope: false,
-      isPunctured: false,
-      punctureLvl: Math.floor(Math.random() * (Math.max(4, STAGE_LENGTH - 3) - 4 + 1)) + 4,
-      startAt: Date.now(),
-    }))
+  const allowExitRef = useRef(false);
+  const isFocusedRef = useRef(isFocused);
+  useEffect(() => {
+    isFocusedRef.current = isFocused;
+  }, [isFocused]);
+  const navTimeoutRef = useRef(null);
+  const lastTickAtRef = useRef(Date.now());
+  const lastSavedAtRef = useRef(0);
+
+  const stageData = currentStage?.data || {};
+  const stageHeights = currentStage?.heights || {};
+  const STAGE_LENGTH = raceState.stageLength || 20;
+
+  const raceFinished = isRaceOver(raceState);
+  const allEliminated = areAllEliminated(raceState);
+
+  // Auto-pause dès qu'une modal est ouverte, l'écran n'est pas focus, ou la course est terminée
+  const isEffectivelyPaused =
+    !currentStage ||
+    paused ||
+    !isFocused ||
+    ravitoLevel !== null ||
+    sprintAlertPlayer !== null ||
+    puncturePlayer !== null ||
+    showPifPafRanking ||
+    showQuitConfirm ||
+    raceFinished;
+
+  const effectivePausedRef = useRef(isEffectivelyPaused);
+  useEffect(() => {
+    const wasPaused = effectivePausedRef.current;
+    effectivePausedRef.current = isEffectivelyPaused;
+    if (wasPaused && !isEffectivelyPaused) {
+      lastTickAtRef.current = Date.now();
+    }
+  }, [isEffectivelyPaused]);
+
+  useEffect(() => {
+    return () => {
+      if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!currentStage) return;
+    if (raceFinished) {
+      clearActiveRace();
+      return;
+    }
+    const now = Date.now();
+    if (now - lastSavedAtRef.current >= 4000) {
+      lastSavedAtRef.current = now;
+      saveActiveRace(raceState);
+    }
+  }, [raceState, raceFinished, currentStage]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextAppState) => {
+      if (nextAppState === 'background' || nextAppState === 'inactive') {
+        if (!isRaceOver(raceRef.current)) {
+          saveActiveRace(raceRef.current);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('beforeRemove', (e) => {
+      if (!isFocusedRef.current || allowExitRef.current || isRaceOver(raceRef.current)) {
+        return;
+      }
+      e.preventDefault();
+      setShowQuitConfirm(true);
+    });
+    return unsubscribe;
+  }, [navigation]);
+
+  const navigateToPodium = useCallback(
+    (stateSnapshot, delayMs = 0) => {
+      const go = () => {
+        const over = isRaceOver(stateSnapshot);
+        if (over) {
+          clearActiveRace();
+        } else {
+          saveActiveRace(stateSnapshot);
+        }
+        navigation.navigate('Podium', {
+          ranking: stateSnapshot.ranking,
+          eliminated: stateSnapshot.ps.filter((p) => p.dnf || p.dope),
+          isGameOver: over,
+          stageTitle: currentStage?.title || '',
+          globalTimer: stateSnapshot.globalTimer,
+        });
+      };
+      if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
+      if (delayMs > 0) {
+        navTimeoutRef.current = setTimeout(go, delayMs);
+      } else {
+        go();
+      }
+    },
+    [navigation, currentStage]
   );
 
-  const [spr, setSpr] = useState(false);
-  const [st, setSt] = useState(600);
-  const [sprintActivatorId, setSprintActivatorId] = useState(null);
-  const [showRavito, setShowRavito] = useState(false);
-  const [ravitoCount, setRavitoCount] = useState({});
-  const [showSprintAlert, setShowSprintAlert] = useState(false);
-  const [showPuncture, setShowPuncture] = useState(false);
-  const [showPifPafRanking, setShowPifPafRanking] = useState(false);
-  const [pifPafPlayers, setPifPafPlayers] = useState([]);
-  const [pifPafRanking, setPifPafRanking] = useState([]);
-  const [isPifPafCompleted, setIsPifPafCompleted] = useState(false);
-  const [ranking, setRanking] = useState([]);
-
-  // --- REFS POUR TIMER STABLE ---
-  const sprRef = useRef(false);
-  const stRef = useRef(600);
-  const psRef = useRef([]);
-  const pifPafShownRef = useRef(false);
-  const pausedRef = useRef(false);
-  useEffect(() => { sprRef.current = spr; }, [spr]);
-  useEffect(() => { stRef.current = st; }, [st]);
-  useEffect(() => { psRef.current = ps; }, [ps]);
-  useEffect(() => { pausedRef.current = paused; }, [paused]);
-
-  // --- TIMER PRINCIPAL (créé une seule fois) ---
-  useEffect(() => {
-    const clock = setInterval(() => {
-      if (pausedRef.current) return;
-
-      setGlobalTimer((prev) => prev + 1);
-
-      setPs((prev) =>
-        prev.map((x) => {
-          if (x.dnf || x.dope) return x;
-          if (x.f) return x.t > 0 ? { ...x, t: x.t - 1 } : x;
-          if (x.lvl === STAGE_LENGTH && sprRef.current && stRef.current > 0) return x;
-          if (x.t <= 0) return { ...x, dnf: true, t: 0 };
-          return { ...x, t: x.t - 1 };
-        })
-      );
-
-      if (sprRef.current && stRef.current > 0) {
-        setSt((s) => {
-          const next = s - 1;
-          stRef.current = next;
-          return next;
-        });
+  const handleEvents = useCallback(
+    (events, nextState) => {
+      for (const ev of events) {
+        switch (ev.type) {
+          case 'SPRINT_ALERT':
+            setSprintAlertPlayer(ev.player);
+            break;
+          case 'PUNCTURE':
+            setPuncturePlayer(ev.player);
+            break;
+          case 'RAVITO':
+            setRavitoLevel(ev.level);
+            break;
+          case 'OPEN_PIF_PAF':
+            setPifPafRanking([]);
+            setShowPifPafRanking(true);
+            break;
+          case 'PLAYER_FINISHED':
+            saveActiveRace(nextState);
+            navigateToPodium(nextState, 400);
+            break;
+          case 'RACE_OVER':
+            clearActiveRace();
+            navigateToPodium(nextState, 400);
+            break;
+          default:
+            break;
+        }
       }
-    }, 1000);
+    },
+    [navigateToPodium]
+  );
+
+  // --- TIMER BASÉ SUR L'HORODATAGE RÉEL ---
+  useEffect(() => {
+    if (!currentStage) return undefined;
+    lastTickAtRef.current = Date.now();
+
+    const clock = setInterval(() => {
+      if (effectivePausedRef.current) {
+        lastTickAtRef.current = Date.now();
+        return;
+      }
+      const now = Date.now();
+      const deltaSec = Math.floor((now - lastTickAtRef.current) / 1000);
+      if (deltaSec >= 1) {
+        lastTickAtRef.current += deltaSec * 1000;
+        const { state: next, events } = tickRaceState(raceRef.current, deltaSec, currentStage);
+        commitState(next);
+        if (events.length > 0) {
+          handleEvents(events, next);
+        }
+      }
+    }, 500);
 
     return () => clearInterval(clock);
-  }, []); // Une seule fois
+  }, [currentStage, commitState, handleEvents]);
 
-  // --- DÉCLENCHEMENT PIFPAF ---
-  useEffect(() => {
-    if (!spr) { pifPafShownRef.current = false; return; }
-    if (st === 0 && !pifPafShownRef.current && !showPifPafRanking) {
-      pifPafShownRef.current = true;
-      const playersAtLvlMax = psRef.current.filter(
-        (p) => p.lvl === STAGE_LENGTH && !p.dnf && !p.dope
-      );
-      setPifPafPlayers(playersAtLvlMax);
-      setShowPifPafRanking(true);
-    }
-  }, [spr, st, showPifPafRanking]);
-
-  // --- HELPERS ---
-  const formatTime = (sec) => `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
-  const formatGlobalTime = (sec) => {
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (h > 0) return `${h}h ${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  };
-
-  const getPositions = (playersArr) => {
-    const alive = playersArr.filter((p) => !p.dnf && !p.dope);
-    const sorted = [...alive].sort((a, b) => {
-      if (b.lvl !== a.lvl) return b.lvl - a.lvl;
-      // Moins de temps restant = presque fini sa bière = meilleur rang
-      return a.t - b.t;
-    });
-    const map = {};
-    sorted.forEach((p, idx) => { map[p.id] = idx + 1; });
-    return { map, total: sorted.length };
-  };
-
-  const getAvgTimePerBeer = (p) => {
-    const beers = Math.max(0, (p.lvl || 1) - 1);
-    if (beers === 0) return null;
-    const elapsedSec = Math.max(1, Math.floor((Date.now() - (p.startAt || Date.now())) / 1000));
-    const avgSec = Math.round(elapsedSec / beers);
-    const m = Math.floor(avgSec / 60);
-    const s2 = (avgSec % 60).toString().padStart(2, '0');
-    return `${m}:${s2}/🍺`;
-  };
-
-  // --- LOGIQUE DE FIN ---
-  const handleFinish = (finishedPlayer, currentPs) => {
-    setRanking((prevRanking) => {
-      const newRanking = [...prevRanking, finishedPlayer];
-      const survivors = currentPs.filter((p) => !p.dnf && !p.dope);
-      const isGameTotallyOver = newRanking.length >= survivors.length;
-
-      setTimeout(() => {
-        navigation.navigate('Podium', { ranking: newRanking, isGameOver: isGameTotallyOver });
-      }, 500);
-
-      return newRanking;
-    });
-  };
-
-  const press = (id) => {
-    let playerToFinish = null;
-    let updatedPsSnapshot = null;
-
-    setPs((curr) => {
-      const p = curr.find((x) => x.id === id);
-      if (!p || p.f || p.dnf || p.dope) return curr;
-
-      const n = p.lvl + 1;
-
-      if (n === STAGE_LENGTH && !spr && !isPifPafCompleted) {
-        setSpr(true);
-        setSprintActivatorId(id);
-        setShowSprintAlert(true);
+  // --- ACTIONS JOUEURS ---
+  const handlePress = useCallback(
+    (id) => {
+      if (effectivePausedRef.current || !currentStage) return;
+      const { state: next, events } = pressPlayer(raceRef.current, id, currentStage);
+      if (next !== raceRef.current) {
+        commitState(next);
+        lastSavedAtRef.current = Date.now();
+        if (!isRaceOver(next)) saveActiveRace(next);
       }
-
-      if (p.lvl === STAGE_LENGTH) {
-        if (isPifPafCompleted) {
-          playerToFinish = p;
-          const nextState = curr.map((x) => (x.id === id ? { ...x, f: true, t: stageData[STAGE_LENGTH]?.t ?? 300 } : x));
-          updatedPsSnapshot = nextState;
-          return nextState;
-        }
-        if (st > 0) return curr;
-        playerToFinish = p;
-        const nextState = curr.map((x) => (x.id === id ? { ...x, f: true, t: stageData[STAGE_LENGTH]?.t ?? 300 } : x));
-        updatedPsSnapshot = nextState;
-        return nextState;
+      if (events.length > 0) {
+        handleEvents(events, next);
       }
+    },
+    [currentStage, commitState, handleEvents]
+  );
 
-      if (n === p.punctureLvl) {
-        setShowPuncture(true);
-        return curr.map((x) =>
-          x.id === id ? { ...x, lvl: n, t: stageData[n]?.t ?? 300, isPunctured: true } : x
-        );
+  const handleVomi = useCallback(
+    (id) => {
+      if (effectivePausedRef.current || !currentStage) return;
+      const { state: next, events } = vomiPlayer(raceRef.current, id, currentStage);
+      if (next !== raceRef.current) {
+        commitState(next);
+        lastSavedAtRef.current = Date.now();
+        if (!isRaceOver(next)) saveActiveRace(next);
       }
-
-      if (stageData[n]?.r) {
-        setRavitoCount((prev) => {
-          const nc = (prev[n] || 0) + 1;
-          if (nc === 3) setShowRavito(true);
-          return { ...prev, [n]: nc };
-        });
+      if (events.length > 0) {
+        handleEvents(events, next);
       }
+    },
+    [currentStage, commitState, handleEvents]
+  );
 
-      return curr.map((x) => {
-        if (x.id !== id) return x;
-        return { ...x, lvl: n, t: stageData[n]?.t ?? 300, isPunctured: false };
-      });
-    });
-
-    if (playerToFinish && updatedPsSnapshot) {
-      handleFinish(playerToFinish, updatedPsSnapshot);
-    }
-  };
-
-  const vomi = (id) => {
-    setPs((curr) => {
-      const updated = curr.map((x) => {
-        if (x.id !== id) return x;
-        if (x.f) return { ...x, dope: true, f: false, t: 0 };
-        if (x.lvl > 1 && !x.dnf)
-          return { ...x, lvl: x.lvl - 1, t: stageData[x.lvl - 1]?.t ?? 300, isPunctured: false };
-        return { ...x };
-      });
-
-      const player = updated.find((p) => p.id === id);
-      if (sprintActivatorId === id && player && player.lvl === (STAGE_LENGTH - 1) && spr && st > 0) {
-        setSpr(false);
-        setSt(600);
-        setSprintActivatorId(null);
+  const handleRevive = useCallback(
+    (id) => {
+      if (effectivePausedRef.current || !currentStage) return;
+      const next = revivePlayer(raceRef.current, id, currentStage);
+      if (next !== raceRef.current) {
+        commitState(next);
+        lastSavedAtRef.current = Date.now();
+        saveActiveRace(next);
       }
-      return updated;
-    });
-  };
+    },
+    [currentStage, commitState]
+  );
 
-  const revive = (id) => {
-    setPs((curr) =>
-      curr.map((x) => (x.id === id && x.dnf ? { ...x, dnf: false, t: stageData[x.lvl]?.t ?? 300 } : x))
+  const handleOpenPifPafModal = useCallback(() => {
+    setPifPafRanking([]);
+    setShowPifPafRanking(true);
+  }, []);
+
+  const handleValidatePifPaf = useCallback(() => {
+    if (!currentStage) return;
+    const { state: next, isGameOver: over } = completePifPafRanking(
+      raceRef.current,
+      pifPafRanking,
+      currentStage
     );
+    commitState(next);
+    setShowPifPafRanking(false);
+    setPifPafRanking([]);
+    if (over) {
+      clearActiveRace();
+      navigateToPodium(next, 400);
+    } else {
+      saveActiveRace(next);
+    }
+  }, [currentStage, pifPafRanking, commitState, navigateToPodium]);
+
+  const handleSaveAndQuit = async () => {
+    await saveActiveRace(raceRef.current);
+    allowExitRef.current = true;
+    setShowQuitConfirm(false);
+    navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
   };
 
-  const cardColor = (item) => {
-    if (item.dnf) return '#1a1a1a';
-    if (item.dope) return '#4a1d6e';
-    if (item.f) return '#1a0a2e';
-    if (item.lvl === STAGE_LENGTH && st > 0) return '#0d2b4a';
-    if (item.isPunctured) return '#4a1800';
-    if (item.t <= 30) return '#5c0a00';
-    if (item.t <= 90) return '#4a2800';
-    return '#0a2a15';
+  const handleAbandonRace = async () => {
+    await clearActiveRace();
+    allowExitRef.current = true;
+    setShowQuitConfirm(false);
+    navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
   };
 
-  const accentColor = (item) => {
-    if (item.dnf) return '#444';
-    if (item.dope) return '#9b59b6';
-    if (item.f) return '#8e44ad';
-    if (item.lvl === STAGE_LENGTH && st > 0) return '#2980b9';
-    if (item.isPunctured) return '#e67e22';
-    if (item.t <= 30) return '#e74c3c';
-    if (item.t <= 90) return '#f39c12';
-    return '#2ecc71';
-  };
+  // --- GÉOMÉTRIE DU GRAPHE SVG ---
+  const shellWidth = Math.min(SW, MAX_RACE_WIDTH);
+  const chartWidth = Math.max(260, shellWidth - 20);
+  const innerChartWidth = chartWidth - CHART_PAD_X * 2;
+  const allHeights = Object.values(stageHeights);
+  const maxHeight = Math.max(...allHeights, 100);
+  const PADDING_TOP = 42;
+  const PADDING_BOTTOM = 16;
+  const DRAWING_HEIGHT = CH - PADDING_TOP - PADDING_BOTTOM;
+  const scaleFactor = DRAWING_HEIGHT / maxHeight;
+  const step = STAGE_LENGTH > 1 ? innerChartWidth / (STAGE_LENGTH - 1) : 0;
 
-  const { map: posMap, total: posTotal } = getPositions(ps);
-
-  // --- POSITIONS EMPILÉES SVG ---
-  const getYMemo = useMemo(
-    () => (h) => CH - PADDING_BOTTOM - ((h || 0) * scaleFactor),
+  const getY = useCallback(
+    (h) => CH - PADDING_BOTTOM - (h || 0) * scaleFactor,
     [scaleFactor]
+  );
+
+  const { linePoints, fillPoints, ravitoCoords, finishCoord } = useMemo(() => {
+    const coords = [...Array(STAGE_LENGTH)].map((_, i) => {
+      const lvl = i + 1;
+      const h = stageHeights[lvl] || 0;
+      return {
+        lvl,
+        x: CHART_PAD_X + i * step,
+        y: getY(h),
+        isRavito: Boolean(stageData[lvl]?.r),
+      };
+    });
+    const line = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    const lastX = (CHART_PAD_X + (STAGE_LENGTH - 1) * step).toFixed(1);
+    const fill = `${line} ${lastX},${CH} ${CHART_PAD_X},${CH}`;
+    return {
+      linePoints: line,
+      fillPoints: fill,
+      ravitoCoords: coords.filter((c) => c.isRavito),
+      finishCoord: coords[coords.length - 1] || null,
+    };
+  }, [STAGE_LENGTH, stageHeights, stageData, step, getY]);
+
+  // --- CLASSEMENT & POSITIONS EMPILÉES ---
+  const { ps, spr, st, pifPafPendingRanking, ranking, globalTimer } = raceState;
+  const { map: posMap, total: posTotal } = useMemo(
+    () => getPositions(ps, ranking),
+    [ps, ranking]
+  );
+
+  const activeChartPlayers = useMemo(
+    () => ps.filter((p) => !p.dnf && !p.dope && p.lvl !== STAGE_LENGTH),
+    [ps, STAGE_LENGTH]
+  );
+
+  const pifPafWaitingPlayers = useMemo(
+    () => getPlayersAtPifPaf(raceState),
+    [raceState]
   );
 
   const playerPositions = useMemo(() => {
     const positions = {};
     const playersByLevel = {};
-    ps.filter((p) => !p.dnf).forEach((p) => {
+    activeChartPlayers.forEach((p) => {
       if (!playersByLevel[p.lvl]) playersByLevel[p.lvl] = [];
       playersByLevel[p.lvl].push(p);
     });
     Object.keys(playersByLevel).forEach((lvlStr) => {
       const lvl = parseInt(lvlStr, 10);
       const playersAtLevel = playersByLevel[lvlStr];
-      const lineY = getYMemo(stageHeights[lvl]);
+      const lineY = getY(stageHeights[lvl]);
       const baseY = lineY - 14;
-      const offsetStep = 30;
-      const sortedPlayers = [...playersAtLevel].sort((a, b) => (posMap[a.id] || 999) - (posMap[b.id] || 999));
+      const offsetStep = 28;
+      const sortedPlayers = [...playersAtLevel].sort(
+        (a, b) => (posMap[a.id] || 999) - (posMap[b.id] || 999)
+      );
       sortedPlayers.forEach((player, index) => {
         let finalY = baseY - index * offsetStep;
         if (index > 0 || sortedPlayers.length > 1) finalY = Math.max(finalY, 4);
-        positions[player.id] = { left: (player.lvl - 1) * step, top: finalY };
+        positions[player.id] = {
+          left: CHART_PAD_X + (player.lvl - 1) * step,
+          top: finalY,
+        };
       });
     });
     return positions;
-  }, [ps, stageHeights, posMap, step, getYMemo]);
+  }, [activeChartPlayers, stageHeights, posMap, step, getY]);
 
   // --- ANIMATIONS JETONS ---
   const animatedPositionsRef = useRef({});
+  const lastTargetRef = useRef({});
+
+  const getOrInitAnimPos = (playerId, targetPos) => {
+    if (!animatedPositionsRef.current[playerId]) {
+      animatedPositionsRef.current[playerId] = {
+        left: new Animated.Value(targetPos.left),
+        top: new Animated.Value(targetPos.top),
+      };
+      lastTargetRef.current[playerId] = { left: targetPos.left, top: targetPos.top };
+    }
+    return animatedPositionsRef.current[playerId];
+  };
+
   useEffect(() => {
-    ps.filter((p) => !p.dnf).forEach((p) => {
+    activeChartPlayers.forEach((p) => {
       const targetPos = playerPositions[p.id];
       if (!targetPos) return;
-      if (!animatedPositionsRef.current[p.id]) {
-        animatedPositionsRef.current[p.id] = {
-          left: new Animated.Value(targetPos.left),
-          top: new Animated.Value(targetPos.top),
-        };
-      } else {
-        const animatedPos = animatedPositionsRef.current[p.id];
-        const hasChanged =
-          Math.abs(animatedPos.left._value - targetPos.left) > 0.5 ||
-          Math.abs(animatedPos.top._value - targetPos.top) > 0.5;
-        if (hasChanged) {
-          Animated.parallel([
-            Animated.spring(animatedPos.left, { toValue: targetPos.left, useNativeDriver: false, tension: 60, friction: 8 }),
-            Animated.spring(animatedPos.top, { toValue: targetPos.top, useNativeDriver: false, tension: 60, friction: 8 }),
-          ]).start();
-        }
+      const anim = getOrInitAnimPos(p.id, targetPos);
+      const prev = lastTargetRef.current[p.id];
+      const hasChanged =
+        !prev ||
+        Math.abs(prev.left - targetPos.left) > 0.5 ||
+        Math.abs(prev.top - targetPos.top) > 0.5;
+      if (hasChanged) {
+        lastTargetRef.current[p.id] = { left: targetPos.left, top: targetPos.top };
+        Animated.parallel([
+          Animated.spring(anim.left, {
+            toValue: targetPos.left,
+            useNativeDriver: false,
+            tension: 60,
+            friction: 8,
+          }),
+          Animated.spring(anim.top, {
+            toValue: targetPos.top,
+            useNativeDriver: false,
+            tension: 60,
+            friction: 8,
+          }),
+        ]).start();
       }
     });
-    Object.keys(animatedPositionsRef.current).forEach((playerId) => {
-      if (!ps.some((p) => p.id === playerId && !p.dnf)) delete animatedPositionsRef.current[playerId];
+
+    const activeIds = new Set(activeChartPlayers.map((p) => p.id));
+    Object.keys(animatedPositionsRef.current).forEach((id) => {
+      if (!activeIds.has(id)) {
+        delete animatedPositionsRef.current[id];
+        delete lastTargetRef.current[id];
+      }
     });
-  }, [playerPositions, ps]);
+  }, [playerPositions, activeChartPlayers]);
 
   // --- ANIMATION PULSE TIMER (< 60s) ---
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const pulseRef = useRef(null);
+  const hasUrgent = ps.some((p) => !p.dnf && !p.dope && !p.f && p.t > 0 && p.t <= 60);
+
   useEffect(() => {
-    const hasUrgent = ps.some((p) => !p.dnf && !p.dope && !p.f && p.t > 0 && p.t <= 60);
-    if (hasUrgent && !paused) {
+    if (hasUrgent && !isEffectivelyPaused) {
       if (!pulseRef.current) {
         pulseRef.current = Animated.loop(
           Animated.sequence([
-            Animated.timing(pulseAnim, { toValue: 1.08, duration: 400, useNativeDriver: true }),
+            Animated.timing(pulseAnim, { toValue: 1.06, duration: 400, useNativeDriver: true }),
             Animated.timing(pulseAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
           ])
         );
         pulseRef.current.start();
       }
-    } else {
+    } else if (pulseRef.current) {
+      pulseRef.current.stop();
+      pulseRef.current = null;
+      pulseAnim.setValue(1);
+    }
+    return () => {
       if (pulseRef.current) {
         pulseRef.current.stop();
         pulseRef.current = null;
-        pulseAnim.setValue(1);
       }
-    }
-  }, [ps, paused]);
+    };
+  }, [hasUrgent, isEffectivelyPaused, pulseAnim]);
 
-  // Rendre le composant carte avec barre de progression et tout le polish
+  // --- CALCUL RESPONSIVE DES CARTES ---
+  const maxCols = shellWidth >= 720 ? 4 : ps.length <= 4 ? 2 : 3;
+  const numColumns = Math.max(1, Math.min(ps.length || 1, maxCols));
+  const headerAreaHeight = 258 + Math.max(insets.top, 20) + (ranking.length > 0 ? 36 : 0);
+  const bannerHeight = (spr && st > 0) || pifPafPendingRanking || allEliminated ? 44 : 0;
+  const availableGridHeight = Math.max(180, SH - headerAreaHeight - bannerHeight - insets.bottom);
+  const rows = Math.max(1, Math.ceil(ps.length / numColumns));
+  const idealCardHeight = Math.floor(availableGridHeight / rows) - 10;
+  const MIN_READABLE_CARD_H = 94;
+  const dynamicCardHeight = Math.min(136, Math.max(MIN_READABLE_CARD_H, idealCardHeight));
+  const needsScroll = rows * (dynamicCardHeight + 10) > availableGridHeight;
+  const gridPadding = 10;
+  const cardMargin = 4;
+  const cardWidth = Math.floor((shellWidth - gridPadding * 2) / numColumns) - cardMargin * 2;
+
+  if (!currentStage) {
+    return (
+      <View style={[s.container, { justifyContent: 'center', alignItems: 'center', padding: 24 }]}>
+        <Text style={{ color: COLORS.white, fontSize: 18, fontWeight: '900', marginBottom: 16 }}>
+          ERREUR : ÉTAPE INTROUVABLE
+        </Text>
+        <FlandersButton
+          label="RETOUR À L'ACCUEIL"
+          onPress={() => navigation.reset({ index: 0, routes: [{ name: 'Home' }] })}
+        />
+      </View>
+    );
+  }
+
+  // Palette de statuts alignée sur Flanders Classics (contrastes nets sur surface sombre)
+  const cardColor = (item) => {
+    if (item.dnf) return '#111111';
+    if (item.dope) return '#220E20';
+    if (item.f) return item.t <= 0 ? '#0E1F15' : '#1F1020';
+    if (item.lvl === STAGE_LENGTH && spr && (st > 0 || pifPafPendingRanking)) return '#0D1F24';
+    if (item.isPunctured) return '#271408';
+    if (item.t <= 30) return '#2A080A';
+    if (item.t <= 90) return '#211E06';
+    return COLORS.surface;
+  };
+
+  const accentColor = (item) => {
+    if (item.dnf) return '#555555';
+    if (item.dope) return COLORS.purpleBright;
+    if (item.f) return item.t <= 0 ? COLORS.green : COLORS.purpleBright;
+    if (item.lvl === STAGE_LENGTH && spr && (st > 0 || pifPafPendingRanking)) return COLORS.cyan;
+    if (item.isPunctured) return COLORS.orange;
+    if (item.t <= 30) return COLORS.red;
+    if (item.t <= 90) return COLORS.yellow;
+    return COLORS.green;
+  };
+
   const renderCard = ({ item }) => {
     const pos = posMap[item.id] || '-';
-    const avg = getAvgTimePerBeer(item);
     const beersFinished = Math.max(0, item.lvl - 1);
     const accent = accentColor(item);
     const bg = cardColor(item);
+    const badgeInk = getInkForColor(accent);
 
-    // Progression de la bière actuelle
     const maxT = stageData[item.lvl]?.t ?? 300;
-    const progress = item.dnf || item.dope ? 0 : Math.max(0, Math.min(1, 1 - item.t / maxT));
+    const progress =
+      item.dnf || item.dope || maxT <= 0
+        ? 0
+        : Math.max(0, Math.min(1, 1 - item.t / maxT));
 
-    const isUrgent = !item.dnf && !item.dope && !item.f && item.t > 0 && item.t <= 60;
+    const isWaitingPifPaf =
+      item.lvl === STAGE_LENGTH && !item.f && spr && (st > 0 || pifPafPendingRanking);
+    const isUrgent = !item.dnf && !item.dope && !item.f && !isWaitingPifPaf && item.t > 0 && item.t <= 60;
     const scaleStyle = isUrgent ? { transform: [{ scale: pulseAnim }] } : {};
-
-    const smallFont = dynamicCardHeight < 60;
-    const medFont = dynamicCardHeight < 90;
+    const isValidatedFinish = item.f && item.t <= 0;
+    const compact = dynamicCardHeight < 108;
+    const dossard = String(item.n).padStart(2, '0');
 
     return (
-      <View style={[s.card, { backgroundColor: bg, height: dynamicCardHeight, borderColor: accent }]}>
-        {/* Barre de progression */}
+      <View
+        style={[
+          s.card,
+          {
+            width: cardWidth,
+            height: dynamicCardHeight,
+            margin: cardMargin,
+            backgroundColor: bg,
+            borderColor: item.dnf ? COLORS.border : accent,
+          },
+        ]}
+      >
+        {/* Barre de progression supérieure */}
         <View style={s.progressBarBg}>
-          <Animated.View
-            style={[
-              s.progressBarFill,
-              { width: `${progress * 100}%`, backgroundColor: accent },
-            ]}
-          />
+          <View style={[s.progressBarFill, { width: `${progress * 100}%`, backgroundColor: accent }]} />
         </View>
 
         <TouchableOpacity
           style={s.cardAction}
-          onPress={() => press(item.id)}
-          disabled={item.dnf || (item.f && item.t <= 0) || item.dope}
-          activeOpacity={0.8}
+          onPress={() => handlePress(item.id)}
+          disabled={isEffectivelyPaused || item.dnf || item.f || item.dope}
+          activeOpacity={0.82}
         >
-          {/* Ligne du haut : photo + nom + position */}
+          {/* Ligne du haut : dossard/photo + nom + position */}
           <View style={s.topRow}>
             {item.photo ? (
-              <Image source={{ uri: item.photo }} style={[s.cardPhoto, { width: smallFont ? 22 : 28, height: smallFont ? 22 : 28, borderRadius: smallFont ? 11 : 14 }]} />
+              <Image
+                source={{ uri: item.photo }}
+                style={[
+                  s.cardPhoto,
+                  {
+                    width: compact ? 22 : 26,
+                    height: compact ? 22 : 26,
+                    borderColor: accent,
+                  },
+                ]}
+              />
             ) : (
-              <View style={[s.cardAvatar, { width: smallFont ? 20 : 26, height: smallFont ? 20 : 26, borderRadius: smallFont ? 10 : 13, backgroundColor: accent }]}>
-                <Text style={[s.cardAvatarText, { fontSize: smallFont ? 8 : 10 }]}>{item.n}</Text>
+              <View
+                style={[
+                  s.cardAvatar,
+                  {
+                    width: compact ? 20 : 24,
+                    height: compact ? 20 : 24,
+                    backgroundColor: accent,
+                  },
+                ]}
+              >
+                <Text style={[s.cardAvatarText, { fontSize: compact ? 9 : 10, color: badgeInk }]}>
+                  {dossard}
+                </Text>
               </View>
             )}
-            <Text style={[s.pseudo, { fontSize: smallFont ? 10 : medFont ? 13 : 16, marginLeft: 4 }]} numberOfLines={1}>
+            <Text style={[s.pseudo, { fontSize: compact ? 11 : 13 }]} numberOfLines={1}>
               {item.name}
             </Text>
-            <Text style={[s.posText, { fontSize: smallFont ? 9 : medFont ? 11 : 14, color: accent }]}>
-              {pos}/{posTotal || '-'}
+            <Text style={[s.posText, { fontSize: compact ? 10 : 11, color: accent }]}>
+              {item.dnf || item.dope ? '—' : `${pos}/${posTotal || '-'}`}
             </Text>
           </View>
 
-          {/* État + timer */}
+          {/* Bloc central : chrono ou bouton Revivre */}
           <View style={s.centerBlock}>
             {item.dnf ? (
-              <TouchableOpacity style={[s.reviveBtn, { paddingVertical: smallFont ? 3 : 5 }]} onPress={() => revive(item.id)}>
-                <Text style={[s.reviveText, { fontSize: smallFont ? 8 : 11 }]}>🔄 REVIVRE</Text>
+              <TouchableOpacity
+                style={s.reviveBtn}
+                onPress={() => handleRevive(item.id)}
+                disabled={isEffectivelyPaused}
+              >
+                <Text style={s.reviveText}>REVIVRE</Text>
               </TouchableOpacity>
             ) : (
-              <Animated.Text style={[s.timerBig, scaleStyle, { fontSize: smallFont ? 16 : medFont ? 22 : 30, color: accent }]}>
-                {item.dope ? 'DISQ' : item.lvl === STAGE_LENGTH && st > 0 ? '⏳' : formatTime(item.t)}
+              <Animated.Text
+                style={[
+                  s.timerBig,
+                  scaleStyle,
+                  { fontSize: compact ? 20 : 25, color: item.t <= 90 && !item.f ? accent : COLORS.white },
+                ]}
+              >
+                {item.dope
+                  ? 'DISQ'
+                  : isValidatedFinish
+                    ? '✓ OK'
+                    : isWaitingPifPaf
+                      ? 'PIF PAF'
+                      : formatTime(item.t)}
               </Animated.Text>
             )}
           </View>
 
-          {/* Ligne du bas : vomi + infos */}
+          {/* Ligne du bas : vomi + badge niveau + bières */}
           <View style={s.bottomRow}>
-            <TouchableOpacity style={s.vomiMini} onPress={() => vomi(item.id)} disabled={item.dnf || item.dope}>
-              <Text style={{ fontSize: smallFont ? 12 : medFont ? 16 : 20 }}>🤮</Text>
+            <TouchableOpacity
+              style={[s.vomiMini, (item.dnf || item.dope || isValidatedFinish) && { opacity: 0.25 }]}
+              onPress={() => handleVomi(item.id)}
+              disabled={isEffectivelyPaused || item.dnf || item.dope || isValidatedFinish}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            >
+              <Text style={{ fontSize: compact ? 14 : 16 }}>🤮</Text>
             </TouchableOpacity>
             <View style={s.bottomInfo}>
-              <Text style={[s.lvlBadge, { fontSize: smallFont ? 7 : 9, backgroundColor: accent }]}>
-                {item.dnf ? 'DNF' : item.dope ? 'DOPÉ' : item.f ? 'FINI ✓' : item.isPunctured ? '🔧 X2' : item.lvl === STAGE_LENGTH && st > 0 ? 'PIF PAF' : `LVL ${item.lvl}`}
+              <Text style={[s.lvlBadge, { backgroundColor: accent, color: badgeInk }]}>
+                {item.dnf
+                  ? 'DNF'
+                  : item.dope
+                    ? 'DOPÉ'
+                    : isValidatedFinish
+                      ? 'VALIDÉ'
+                      : item.f
+                        ? 'FINI ✓'
+                        : item.isPunctured
+                          ? '🔧 X2'
+                          : isWaitingPifPaf
+                            ? 'ATTENTE'
+                            : `LVL ${String(item.lvl).padStart(2, '0')}`}
               </Text>
               {beersFinished > 0 && !item.dnf && !item.dope && (
-                <Text style={[s.beerCount, { fontSize: smallFont ? 7 : 9 }]}>{'🍺'.repeat(Math.min(beersFinished, 5))}{beersFinished > 5 ? `+${beersFinished - 5}` : ''}</Text>
+                <Text style={s.beerCount}>
+                  {'🍺'.repeat(Math.min(beersFinished, 4))}
+                  {beersFinished > 4 ? `+${beersFinished - 4}` : ''}
+                </Text>
               )}
             </View>
           </View>
@@ -478,191 +696,457 @@ export default function GameScreen({ route, navigation }) {
 
   return (
     <View style={s.container}>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle="light-content" backgroundColor={COLORS.bg} />
 
-      {/* ZONE GRAPHIQUE */}
-      <View style={[s.gArea, { height: GAREA_H }]}>
-        <View style={s.headerChart}>
-          <Text style={[s.title, { color: currentStage.color }]}>{currentStage.title}</Text>
-          <View style={s.headerRight}>
-            {/* PAUSE */}
-            <TouchableOpacity style={s.pauseBtn} onPress={() => setPaused((p) => !p)}>
-              <Text style={s.pauseIcon}>{paused ? '▶' : '⏸'}</Text>
-            </TouchableOpacity>
-            <View style={[s.globalTimerBox, { borderColor: currentStage.color + '55' }]}>
-              <Text style={[s.globalTimerText, { color: currentStage.color }]}>{formatGlobalTime(globalTimer)}</Text>
+      <View style={[s.raceShell, { width: shellWidth }]}>
+        {/* ZONE TELEMETRIE & GRAPHIQUE (Style Eurosport Tour of Flanders Image 1) */}
+        <View style={[s.gArea, { paddingTop: Math.max(insets.top + 8, 16) }]}>
+          <View style={[s.headerChart, { width: chartWidth }]}>
+            <View style={s.headerLeft}>
+              <TouchableOpacity
+                style={s.iconSquareBtn}
+                onPress={() => setShowQuitConfirm(true)}
+                accessibilityLabel="Quitter la course"
+              >
+                <Text style={s.exitIcon}>←</Text>
+              </TouchableOpacity>
+              <View style={[s.headerRule, { backgroundColor: currentStage.color }]} />
+              <SectorBadge
+                type={currentStage.sectorType || 'cobble'}
+                size={24}
+                bgColor={currentStage.color}
+              />
+              <View style={{ flex: 1 }}>
+                <Text style={[s.stageCategoryTiny, { color: currentStage.color }]} numberOfLines={1}>
+                  {currentStage.category || 'COURSE'} • LIVE
+                </Text>
+                <Text style={s.title} numberOfLines={1}>
+                  {currentStage.title}
+                </Text>
+              </View>
+            </View>
+
+            <View style={s.headerRight}>
+              <TouchableOpacity
+                style={[s.iconSquareBtn, paused && { borderColor: COLORS.yellow, backgroundColor: COLORS.yellow }]}
+                onPress={() => setPaused((p) => !p)}
+                accessibilityLabel={paused ? 'Reprendre' : 'Mettre en pause'}
+              >
+                <Text style={[s.pauseIcon, paused && { color: COLORS.ink }]}>
+                  {paused ? '▶' : '⏸'}
+                </Text>
+              </TouchableOpacity>
+              <View style={[s.globalTimerBox, { borderColor: currentStage.color }]}>
+                <Text style={s.globalTimerText}>{formatGlobalTime(globalTimer)}</Text>
+              </View>
             </View>
           </View>
-        </View>
 
-        {/* PAUSE OVERLAY */}
-        {paused && (
-          <View style={s.pauseOverlay}>
-            <Text style={s.pauseOverlayText}>⏸ PAUSE</Text>
-          </View>
-        )}
+          {/* Bouton Podium */}
+          {ranking.length > 0 && (
+            <TouchableOpacity
+              style={s.podiumButton}
+              onPress={() => navigateToPodium(raceRef.current, 0)}
+              activeOpacity={0.85}
+            >
+              <Text style={s.podiumButtonText}>🏆 PODIUM ({ranking.length})  →</Text>
+            </TouchableOpacity>
+          )}
 
-        {/* Bouton podium */}
-        {ranking.length > 0 && (
-          <TouchableOpacity
-            style={s.podiumButton}
-            onPress={() => {
-              const survivors = ps.filter((p) => !p.dnf && !p.dope);
-              navigation.navigate('Podium', { ranking, isGameOver: ranking.length >= survivors.length });
-            }}
-          >
-            <Text style={s.podiumButtonText}>🏆 PODIUM ({ranking.length})</Text>
-          </TouchableOpacity>
-        )}
+          {/* CADRE PROFIL ALTIMÉTRIQUE */}
+          <View style={[s.chartFrame, { width: chartWidth }]}>
+            <Svg height={CH} width={chartWidth}>
+              <Defs>
+                <LinearGradient id="grad" x1="0" y1="0" x2="0" y2="1">
+                  <Stop offset="0" stopColor={currentStage.color} stopOpacity="0.45" />
+                  <Stop offset="1" stopColor={currentStage.color} stopOpacity="0.02" />
+                </LinearGradient>
+              </Defs>
+              {/* Grille télémétrie discrète */}
+              <Line x1={CHART_PAD_X} y1={PADDING_TOP} x2={chartWidth - CHART_PAD_X} y2={PADDING_TOP} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
+              <Line x1={CHART_PAD_X} y1={CH / 2} x2={chartWidth - CHART_PAD_X} y2={CH / 2} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
+              <Line x1={CHART_PAD_X} y1={CH - PADDING_BOTTOM} x2={chartWidth - CHART_PAD_X} y2={CH - PADDING_BOTTOM} stroke="rgba(255,255,255,0.16)" strokeWidth="1" />
 
-        <View style={s.chart}>
-          <Svg height={CH} width={SW * 0.92}>
-            <Defs>
-              <LinearGradient id="grad" x1="0" y1="0" x2="0" y2="1">
-                <Stop offset="0" stopColor={currentStage.color} stopOpacity="0.7" />
-                <Stop offset="1" stopColor={currentStage.color} stopOpacity="0.05" />
-              </LinearGradient>
-            </Defs>
-            <Path d={`M ${fillPoints} Z`} fill="url(#grad)" />
-            <Polyline
-              points={linePoints}
-              fill="none"
-              stroke={currentStage.color}
-              strokeWidth="2.5"
-              strokeLinejoin="round"
-            />
-          </Svg>
+              <Path d={`M ${fillPoints} Z`} fill="url(#grad)" />
+              {/* Courbe blanche nette inspirée du profil Eurosport Tour des Flandres */}
+              <Polyline
+                points={linePoints}
+                fill="none"
+                stroke={COLORS.white}
+                strokeWidth="2.5"
+                strokeLinejoin="round"
+              />
 
-          {ps.map(
-            (p) =>
-              !p.dnf && p.lvl !== STAGE_LENGTH && playerPositions[p.id] && animatedPositionsRef.current[p.id] && (
+              {/* Repères Ravito */}
+              {ravitoCoords.map((c) => (
+                <Rect
+                  key={c.lvl}
+                  x={c.x - 3}
+                  y={c.y - 3}
+                  width={6}
+                  height={6}
+                  rx={1}
+                  fill={currentStage.color}
+                  stroke={COLORS.bgDeep}
+                  strokeWidth="1.2"
+                />
+              ))}
+
+              {/* Repère arrivée Pif Paf */}
+              {finishCoord && (
+                <Rect
+                  x={finishCoord.x - 4.5}
+                  y={finishCoord.y - 4.5}
+                  width={9}
+                  height={9}
+                  rx={1}
+                  fill={COLORS.red}
+                  stroke={COLORS.white}
+                  strokeWidth="1.2"
+                />
+              )}
+            </Svg>
+
+            {/* Jetons joueurs actifs */}
+            {activeChartPlayers.map((p) => {
+              const targetPos = playerPositions[p.id];
+              if (!targetPos) return null;
+              const animPos = getOrInitAnimPos(p.id, targetPos);
+              const pColor = accentColor(p);
+              return (
                 <Animated.View
                   key={p.id}
                   style={[
                     s.ball,
                     {
-                      left: animatedPositionsRef.current[p.id].left,
-                      top: animatedPositionsRef.current[p.id].top,
-                      backgroundColor: accentColor(p),
-                      borderColor: 'rgba(255,255,255,0.6)',
+                      left: animPos.left,
+                      top: animPos.top,
+                      backgroundColor: pColor,
+                      borderColor: COLORS.white,
                     },
                   ]}
                 >
-                  {p.photo ? <Image source={{ uri: p.photo }} style={s.ballImg} /> : <Text style={s.bt}>{p.n}</Text>}
+                  {p.photo ? (
+                    <Image source={{ uri: p.photo }} style={s.ballImg} />
+                  ) : (
+                    <Text style={[s.bt, { color: getInkForColor(pColor) }]}>{p.n}</Text>
+                  )}
                 </Animated.View>
-              )
-          )}
+              );
+            })}
 
-          {/* Zone d'attente PifPaf */}
-          {spr && (
-            <View style={s.pifPafZone}>
-              <Text style={s.pifPafZoneTitle}>⏳ PIF PAF</Text>
-              <View style={s.pifPafZoneContent}>
-                {ps.filter((p) => !p.dnf && p.lvl === STAGE_LENGTH).map((p) => (
-                  <View key={p.id} style={[s.ballMini, { backgroundColor: accentColor(p) }]}>
-                    {p.photo ? <Image source={{ uri: p.photo }} style={s.ballImg} /> : <Text style={s.btMini}>{p.n}</Text>}
-                  </View>
-                ))}
+            {/* Zone d'attente Pif Paf */}
+            {spr && pifPafWaitingPlayers.length > 0 && (
+              <View style={s.pifPafZone}>
+                <Text style={s.pifPafZoneTitle}>PIF PAF</Text>
+                <View style={s.pifPafZoneContent}>
+                  {pifPafWaitingPlayers.map((p) => {
+                    const pColor = accentColor(p);
+                    return (
+                      <View key={p.id} style={[s.ballMini, { backgroundColor: pColor }]}>
+                        {p.photo ? (
+                          <Image source={{ uri: p.photo }} style={s.ballImg} />
+                        ) : (
+                          <Text style={[s.btMini, { color: getInkForColor(pColor) }]}>{p.n}</Text>
+                        )}
+                      </View>
+                    );
+                  })}
+                </View>
               </View>
-            </View>
-          )}
+            )}
+          </View>
         </View>
+
+        {/* BARRE PIF PAF OU BOUTON DE RÉOUVERTURE */}
+        {spr && st > 0 && (
+          <View
+            style={[
+              s.stBar,
+              { backgroundColor: st <= 60 ? COLORS.red : st <= 180 ? COLORS.orange : COLORS.cyan },
+            ]}
+          >
+            <Text style={[s.stT, { color: st <= 60 ? COLORS.white : COLORS.ink }]}>
+              ⏱  PIF PAF EN COURS  •  {formatTime(st)}
+            </Text>
+          </View>
+        )}
+
+        {pifPafPendingRanking && !showPifPafRanking && (
+          <TouchableOpacity
+            style={[s.stBar, { backgroundColor: COLORS.red }]}
+            onPress={handleOpenPifPafModal}
+            activeOpacity={0.85}
+          >
+            <Text style={[s.stT, { color: COLORS.white }]}>
+              🏁  CLASSER LE PIF PAF ({pifPafWaitingPlayers.length} COUREUR{pifPafWaitingPlayers.length > 1 ? 'S' : ''})  →
+            </Text>
+          </TouchableOpacity>
+        )}
+
+        {/* BANDEAU SI TOUT LE MONDE EST ÉLIMINÉ */}
+        {allEliminated && (
+          <View style={[s.stBar, { backgroundColor: '#2A080A', borderTopWidth: 1, borderBottomWidth: 1, borderColor: COLORS.red, justifyContent: 'space-between' }]}>
+            <Text style={[s.stT, { color: COLORS.white, fontSize: 12 }]}>
+              TOUS ÉLIMINÉS (REVIVE OU FIN)
+            </Text>
+            <TouchableOpacity
+              style={s.endElimBtn}
+              onPress={() => {
+                clearActiveRace();
+                navigation.navigate('Podium', {
+                  ranking: [],
+                  eliminated: ps,
+                  isGameOver: true,
+                  stageTitle: currentStage.title,
+                  globalTimer,
+                });
+              }}
+            >
+              <Text style={s.endElimBtnText}>TERMINER</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* GRILLE DES COUREURS */}
+        <FlatList
+          key={`grid-${numColumns}`}
+          data={ps}
+          numColumns={numColumns}
+          keyExtractor={(it) => it.id}
+          renderItem={renderCard}
+          scrollEnabled={needsScroll}
+          contentContainerStyle={{
+            paddingHorizontal: gridPadding,
+            paddingTop: 6,
+            paddingBottom: Math.max(insets.bottom + 12, 16),
+          }}
+          style={s.list}
+        />
       </View>
 
-      {/* BARRE PIF PAF — bien visible entre le graphe et les cartes */}
-      {spr && st > 0 && (
-        <View style={[s.stBar, { backgroundColor: st <= 60 ? '#c0392b' : st <= 180 ? '#e67e22' : '#2980b9' }]}>
-          <Text style={s.stT}>
-            ⏱ PIF PAF : {Math.floor(st / 60)}:{(st % 60).toString().padStart(2, '0')}
-          </Text>
+      {/* OVERLAY PAUSE PLEIN ÉCRAN */}
+      {paused && (
+        <View style={s.pauseOverlay}>
+          <View style={s.modalShell}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.yellow }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.ink }]}>COURSE EN PAUSE</Text>
+              <SectorBadge type="cobble" size={22} bgColor={COLORS.ink} inkColor={COLORS.yellow} />
+            </View>
+            <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
+            <View style={s.modalInner}>
+              <Text style={s.mT}>CHRONOS SUSPENDUS</Text>
+              <Text style={s.mSub}>Tous les compteurs individuels et le chrono global sont arrêtés.</Text>
+              <FlandersButton
+                label="▶  REPRENDRE LA COURSE"
+                onPress={() => setPaused(false)}
+                bgColor={COLORS.yellow}
+                style={{ width: '100%', marginBottom: 10 }}
+              />
+              <FlandersButton
+                label="QUITTER / SAUVEGARDER"
+                onPress={() => {
+                  setPaused(false);
+                  setShowQuitConfirm(true);
+                }}
+                variant="ghost"
+                style={{ width: '100%' }}
+              />
+            </View>
+          </View>
         </View>
       )}
 
-      <FlatList
-        data={ps}
-        numColumns={3}
-        keyExtractor={(it) => it.id}
-        renderItem={renderCard}
-        scrollEnabled={false}
-        style={s.list}
-      />
-
       {/* MODAL RAVITO */}
-      <Modal visible={showRavito} transparent animationType="fade">
+      <Modal
+        visible={ravitoLevel !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRavitoLevel(null)}
+      >
         <View style={s.mBg}>
-          <View style={s.mBox}>
-            <Text style={s.mT}>🍹 RAVITO !</Text>
-            <Text style={{ color: '#888', marginBottom: 16, textAlign: 'center', fontSize: 13 }}>Choisissez un jeu</Text>
-            {['DING DING 🔔', 'VIKING 🪖', 'GRENOUILLE 🐸', 'AUTRE 🎲'].map((g) => (
-              <TouchableOpacity key={g} style={s.mBtn} onPress={() => setShowRavito(false)}>
-                <Text style={s.mBtnT}>{g}</Text>
-              </TouchableOpacity>
-            ))}
+          <View style={s.modalShell}>
+            <View style={[s.modalBanner, { backgroundColor: currentStage.color }]}>
+              <Text style={[s.modalBannerText, { color: getInkForColor(currentStage.color) }]}>
+                ZONE RAVITO • LVL {String(ravitoLevel || 0).padStart(2, '0')}
+              </Text>
+              <SectorBadge type="cobble" size={22} bgColor={COLORS.bgDeep} inkColor={currentStage.color} />
+            </View>
+            <CobbleRibbon color={currentStage.color} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
+            <View style={s.modalInner}>
+              <Text style={s.mT}>RAVITAILLEMENT</Text>
+              <Text style={s.mSub}>Les chronos sont en pause. Choisissez un mini-jeu :</Text>
+              <View style={{ width: '100%', gap: 8 }}>
+                {['DING DING 🔔', 'VIKING 🪖', 'GRENOUILLE 🐸', 'AUTRE 🎲'].map((g) => (
+                  <FlandersButton
+                    key={g}
+                    label={g}
+                    onPress={() => setRavitoLevel(null)}
+                    bgColor={COLORS.yellow}
+                    style={{ width: '100%', paddingVertical: 13 }}
+                  />
+                ))}
+              </View>
+            </View>
           </View>
         </View>
       </Modal>
 
-      {/* MODAL SPRINT */}
-      <Modal visible={showSprintAlert} transparent animationType="slide">
-        <View style={[s.mBg, { backgroundColor: 'rgba(192, 57, 43, 0.95)' }]}>
-          <View style={s.mBox}>
-            <Text style={{ fontSize: 48, marginBottom: 8 }}>🏁</Text>
-            <Text style={[s.mT, { color: '#e74c3c' }]}>PIF PAF GÉNÉRAL !</Text>
-            <Text style={{ color: '#888', textAlign: 'center', marginBottom: 20, fontSize: 13 }}>
-              Le chrono de 10 min est lancé
-            </Text>
-            <TouchableOpacity style={[s.mBtn, { backgroundColor: '#e74c3c', width: '100%' }]} onPress={() => setShowSprintAlert(false)}>
-              <Text style={[s.mBtnT, { color: 'white' }]}>C'EST PARTI 🚀</Text>
-            </TouchableOpacity>
+      {/* MODAL SPRINT / PIF PAF */}
+      <Modal
+        visible={sprintAlertPlayer !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSprintAlertPlayer(null)}
+      >
+        <View style={s.mBg}>
+          <View style={[s.modalShell, { borderColor: COLORS.red }]}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.red }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.white }]}>SPRINT FINAL</Text>
+              <SectorBadge type="finish" size={22} bgColor={COLORS.white} inkColor={COLORS.red} />
+            </View>
+            <CobbleRibbon color={COLORS.red} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
+            <View style={s.modalInner}>
+              <Text style={[s.mT, { color: COLORS.red }]}>PIF PAF GÉNÉRAL !</Text>
+              <Text style={s.mHighlight}>{sprintAlertPlayer?.name}</Text>
+              <Text style={s.mSub}>
+                Atteint le dernier niveau ! Le chrono final de {Math.round(PIF_PAF_DURATION / 60)} min est lancé.
+              </Text>
+              <FlandersButton
+                label="C'EST PARTI  →"
+                onPress={() => setSprintAlertPlayer(null)}
+                bgColor={COLORS.red}
+                style={{ width: '100%' }}
+              />
+            </View>
           </View>
         </View>
       </Modal>
 
       {/* MODAL CREVAISON */}
-      <Modal visible={showPuncture} transparent animationType="fade">
-        <View style={[s.mBg, { backgroundColor: 'rgba(150, 60, 0, 0.95)' }]}>
-          <View style={s.mBox}>
-            <Text style={{ fontSize: 48, marginBottom: 8 }}>🔧</Text>
-            <Text style={[s.mT, { color: '#e67e22' }]}>CREVAISON !</Text>
-            <Text style={{ color: '#888', textAlign: 'center', marginBottom: 20, fontSize: 13 }}>
-              Tu dois boire X2 sur ce niveau
-            </Text>
-            <TouchableOpacity style={[s.mBtn, { backgroundColor: '#e67e22', width: '100%' }]} onPress={() => setShowPuncture(false)}>
-              <Text style={[s.mBtnT, { color: 'white' }]}>ON Y VA 💪</Text>
-            </TouchableOpacity>
+      <Modal
+        visible={puncturePlayer !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPuncturePlayer(null)}
+      >
+        <View style={s.mBg}>
+          <View style={[s.modalShell, { borderColor: COLORS.orange }]}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.orange }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.ink }]}>INCIDENT MÉCANIQUE</Text>
+              <SectorBadge type="bolt" size={22} bgColor={COLORS.ink} inkColor={COLORS.orange} />
+            </View>
+            <CobbleRibbon color={COLORS.orange} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
+            <View style={s.modalInner}>
+              <Text style={[s.mT, { color: COLORS.orange }]}>CREVAISON !</Text>
+              <Text style={s.mHighlight}>{puncturePlayer?.name}</Text>
+              <Text style={s.mSub}>Pénalité sur ce secteur : tu dois boire X2 sur ce niveau !</Text>
+              <FlandersButton
+                label="ON Y VA  →"
+                onPress={() => setPuncturePlayer(null)}
+                bgColor={COLORS.orange}
+                style={{ width: '100%' }}
+              />
+            </View>
           </View>
         </View>
       </Modal>
 
       {/* MODAL CLASSEMENT PIF PAF */}
-      <Modal visible={showPifPafRanking} transparent animationType="slide">
+      <Modal
+        visible={showPifPafRanking}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          setShowPifPafRanking(false);
+          setPifPafRanking([]);
+        }}
+      >
         <View style={s.mBg}>
-          <View style={[s.mBox, { maxHeight: '85%', width: '92%' }]}>
-            <Text style={[s.mT, { color: '#e74c3c', marginBottom: 4 }]}>🏁 CLASSEMENT PIF PAF</Text>
-            <Text style={{ color: '#555', marginBottom: 14, textAlign: 'center', fontSize: 13 }}>
-              Tape dans l'ordre d'arrivée
-            </Text>
+          <View style={[s.modalShell, { maxHeight: '88%', maxWidth: 450, borderColor: COLORS.red }]}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.red }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.white }]}>PHOTO-FINISH</Text>
+              <SectorBadge type="finish" size={22} bgColor={COLORS.white} inkColor={COLORS.red} />
+            </View>
+            <View style={s.modalInner}>
+              <Text style={s.mT}>CLASSEMENT PIF PAF</Text>
+              <Text style={[s.mSub, { marginBottom: 12 }]}>
+                Tape les coureurs dans leur ordre d'arrivée
+              </Text>
 
-            <ScrollView style={{ maxHeight: 420, width: '100%' }} showsVerticalScrollIndicator={false}>
-              {pifPafRanking.length > 0 && (
-                <View style={{ marginBottom: 14 }}>
-                  <Text style={{ color: '#e74c3c', fontWeight: 'bold', marginBottom: 8, fontSize: 12 }}>
-                    ✅ Classement actuel :
-                  </Text>
-                  {pifPafRanking.map((player, index) => (
+              <ScrollView style={{ maxHeight: 360, width: '100%' }} showsVerticalScrollIndicator={false}>
+                {pifPafRanking.length > 0 && (
+                  <View style={{ marginBottom: 14 }}>
+                    <Text style={s.pifSectionLabel}>CLASSEMENT VALIDÉ (TAPE POUR RETIRER)</Text>
+                    {pifPafRanking.map((player, index) => (
+                      <TouchableOpacity
+                        key={player.id}
+                        style={s.pifPafRankedCard}
+                        onPress={() => {
+                          const newR = [...pifPafRanking];
+                          newR.splice(index, 1);
+                          setPifPafRanking(newR);
+                        }}
+                      >
+                        <SectorBadge
+                          type="number"
+                          label={String(index + 1).padStart(2, '0')}
+                          size={30}
+                          bgColor={COLORS.yellow}
+                          inkColor={COLORS.ink}
+                        />
+                        <View style={s.pifPafPlayerInfo}>
+                          {player.photo ? (
+                            <Image source={{ uri: player.photo }} style={s.pifPafPlayerPhoto} />
+                          ) : (
+                            <View style={s.pifPafPlayerAvatar}>
+                              <Text style={s.pifPafPlayerAvatarText}>{player.n}</Text>
+                            </View>
+                          )}
+                          <Text style={s.pifPafPlayerName} numberOfLines={1}>
+                            {player.name}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: 6 }}>
+                          <TouchableOpacity
+                            style={s.reorderBtn}
+                            onPress={() => {
+                              if (index > 0) {
+                                const newR = [...pifPafRanking];
+                                [newR[index - 1], newR[index]] = [newR[index], newR[index - 1]];
+                                setPifPafRanking(newR);
+                              }
+                            }}
+                          >
+                            <Text style={s.reorderBtnText}>↑</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={s.reorderBtn}
+                            onPress={() => {
+                              if (index < pifPafRanking.length - 1) {
+                                const newR = [...pifPafRanking];
+                                [newR[index], newR[index + 1]] = [newR[index + 1], newR[index]];
+                                setPifPafRanking(newR);
+                              }
+                            }}
+                          >
+                            <Text style={s.reorderBtnText}>↓</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
+
+                <Text style={s.pifSectionLabel}>EN ATTENTE DE CLASSEMENT</Text>
+                {pifPafWaitingPlayers
+                  .filter((p) => !pifPafRanking.some((r) => r.id === p.id))
+                  .map((player) => (
                     <TouchableOpacity
                       key={player.id}
-                      style={s.pifPafRankedCard}
-                      onPress={() => {
-                        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                        const newR = [...pifPafRanking];
-                        newR.splice(index, 1);
-                        setPifPafRanking(newR);
-                      }}
+                      style={s.pifPafPlayerCard}
+                      onPress={() => setPifPafRanking((curr) => [...curr, player])}
                     >
-                      <View style={s.pifPafRankBadge}>
-                        <Text style={s.pifPafRankText}>#{index + 1}</Text>
-                      </View>
                       <View style={s.pifPafPlayerInfo}>
                         {player.photo ? (
                           <Image source={{ uri: player.photo }} style={s.pifPafPlayerPhoto} />
@@ -671,101 +1155,77 @@ export default function GameScreen({ route, navigation }) {
                             <Text style={s.pifPafPlayerAvatarText}>{player.n}</Text>
                           </View>
                         )}
-                        <Text style={s.pifPafPlayerName}>{player.name}</Text>
+                        <Text style={s.pifPafPlayerName} numberOfLines={1}>
+                          {player.name}
+                        </Text>
                       </View>
-                      <View style={{ flexDirection: 'row', gap: 6 }}>
-                        <TouchableOpacity onPress={() => {
-                          if (index > 0) {
-                            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                            const newR = [...pifPafRanking];
-                            [newR[index - 1], newR[index]] = [newR[index], newR[index - 1]];
-                            setPifPafRanking(newR);
-                          }
-                        }}><Text style={{ fontSize: 18 }}>⬆️</Text></TouchableOpacity>
-                        <TouchableOpacity onPress={() => {
-                          if (index < pifPafRanking.length - 1) {
-                            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                            const newR = [...pifPafRanking];
-                            [newR[index], newR[index + 1]] = [newR[index + 1], newR[index]];
-                            setPifPafRanking(newR);
-                          }
-                        }}><Text style={{ fontSize: 18 }}>⬇️</Text></TouchableOpacity>
-                      </View>
+                      <Text style={s.pifPlus}>+</Text>
                     </TouchableOpacity>
                   ))}
-                </View>
-              )}
 
-              <Text style={{ color: '#444', fontWeight: 'bold', marginBottom: 8, fontSize: 12 }}>
-                🕐 Pas encore classés :
+                {pifPafWaitingPlayers.length === 0 && (
+                  <Text style={s.mSub}>Aucun coureur en attente au Pif Paf.</Text>
+                )}
+              </ScrollView>
+
+              <View style={{ flexDirection: 'row', marginTop: 14, gap: 10, width: '100%' }}>
+                <FlandersButton
+                  label="PLUS TARD"
+                  variant="ghost"
+                  onPress={() => {
+                    setShowPifPafRanking(false);
+                    setPifPafRanking([]);
+                  }}
+                  style={{ flex: 0.9 }}
+                />
+                <FlandersButton
+                  label={`VALIDER (${pifPafRanking.length}/${pifPafWaitingPlayers.length})`}
+                  bgColor={COLORS.green}
+                  disabled={pifPafRanking.length !== pifPafWaitingPlayers.length}
+                  onPress={handleValidatePifPaf}
+                  style={{ flex: 1.2 }}
+                />
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* MODAL CONFIRMATION QUITTER */}
+      <Modal
+        visible={showQuitConfirm}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowQuitConfirm(false)}
+      >
+        <View style={s.mBg}>
+          <View style={s.modalShell}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.surfaceElevated }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.yellow }]}>DIRECTION DE COURSE</Text>
+            </View>
+            <View style={s.modalInner}>
+              <Text style={s.mT}>QUITTER LA COURSE ?</Text>
+              <Text style={s.mSub}>
+                Sauvegarde la course pour la reprendre depuis l'accueil, ou abandonne définitivement.
               </Text>
-              {pifPafPlayers
-                .filter((p) => !pifPafRanking.some((r) => r.id === p.id))
-                .map((player) => (
-                  <TouchableOpacity
-                    key={player.id}
-                    style={s.pifPafPlayerCard}
-                    onPress={() => {
-                      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                      setPifPafRanking([...pifPafRanking, player]);
-                    }}
-                  >
-                    <View style={s.pifPafPlayerInfo}>
-                      {player.photo ? (
-                        <Image source={{ uri: player.photo }} style={s.pifPafPlayerPhoto} />
-                      ) : (
-                        <View style={s.pifPafPlayerAvatar}>
-                          <Text style={s.pifPafPlayerAvatarText}>{player.n}</Text>
-                        </View>
-                      )}
-                      <Text style={s.pifPafPlayerName}>{player.name}</Text>
-                    </View>
-                    <Text style={{ color: '#555', fontSize: 22 }}>➕</Text>
-                  </TouchableOpacity>
-                ))}
-            </ScrollView>
-
-            <View style={{ flexDirection: 'row', marginTop: 16, gap: 10 }}>
-              <TouchableOpacity
-                style={[s.mBtn, { backgroundColor: '#2c2c2c', flex: 1 }]}
-                onPress={() => { setShowPifPafRanking(false); setPifPafRanking([]); }}
-              >
-                <Text style={[s.mBtnT, { color: '#aaa' }]}>Annuler</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[s.mBtn, { backgroundColor: pifPafRanking.length === pifPafPlayers.length ? '#27ae60' : '#2c2c2c', flex: 1 }]}
-                disabled={pifPafRanking.length !== pifPafPlayers.length}
-                onPress={() => {
-                  const sortedRanking = [...pifPafRanking];
-                  const updatedPs = ps.map((x) => {
-                    const rankIndex = sortedRanking.findIndex((r) => r.id === x.id);
-                    return rankIndex >= 0 ? { ...x, f: true, t: stageData[STAGE_LENGTH]?.t ?? 300 } : x;
-                  });
-                  setPs(updatedPs);
-                  setRanking((prevRanking) => {
-                    const newRanking = [...prevRanking, ...sortedRanking];
-                    const survivors = updatedPs.filter((p) => !p.dnf && !p.dope);
-                    const isGameTotallyOver = newRanking.length >= survivors.length;
-                    if (isGameTotallyOver) {
-                      setTimeout(() => {
-                        navigation.navigate('Podium', { ranking: newRanking, isGameOver: isGameTotallyOver });
-                      }, 500);
-                    }
-                    return newRanking;
-                  });
-                  setSpr(false);
-                  setSt(600);
-                  setSprintActivatorId(null);
-                  setShowPifPafRanking(false);
-                  setPifPafRanking([]);
-                  setPifPafPlayers([]);
-                  setIsPifPafCompleted(true);
-                }}
-              >
-                <Text style={[s.mBtnT, { color: pifPafRanking.length === pifPafPlayers.length ? 'white' : '#555' }]}>
-                  Valider ({pifPafRanking.length}/{pifPafPlayers.length})
-                </Text>
-              </TouchableOpacity>
+              <View style={{ width: '100%', gap: 8 }}>
+                <FlandersButton
+                  label="▶  CONTINUER LA COURSE"
+                  onPress={() => setShowQuitConfirm(false)}
+                  bgColor={COLORS.yellow}
+                />
+                <FlandersButton
+                  label="SAUVEGARDER & MENU"
+                  onPress={handleSaveAndQuit}
+                  variant="outline"
+                  bgColor={COLORS.cyan}
+                />
+                <FlandersButton
+                  label="✖  ABANDONNER LA PARTIE"
+                  onPress={handleAbandonRace}
+                  bgColor={COLORS.red}
+                />
+              </View>
             </View>
           </View>
         </View>
@@ -775,56 +1235,83 @@ export default function GameScreen({ route, navigation }) {
 }
 
 const s = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#080808' },
+  container: { flex: 1, backgroundColor: COLORS.bg, alignItems: 'center' },
+  raceShell: { flex: 1, alignItems: 'center' },
 
-  gArea: { backgroundColor: '#080808', paddingTop: 36, alignItems: 'center' },
+  gArea: {
+    width: '100%',
+    backgroundColor: COLORS.bg,
+    alignItems: 'center',
+    paddingBottom: 6,
+  },
   headerChart: {
-    width: SW * 0.92,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 6,
+    marginBottom: 8,
+    gap: 8,
   },
-  title: { color: '#FFF', fontWeight: '900', fontSize: 18, letterSpacing: 1 },
-  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-
-  pauseBtn: {
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  headerRule: {
+    width: 3,
+    height: 28,
+  },
+  iconSquareBtn: {
     width: 34,
     height: 34,
-    borderRadius: 17,
-    backgroundColor: '#1a1a1a',
+    backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#333',
+    borderColor: COLORS.borderStrong,
     justifyContent: 'center',
     alignItems: 'center',
+    ...SHAPES.badge,
   },
-  pauseIcon: { color: '#FFD700', fontSize: 14, fontWeight: 'bold' },
+  exitIcon: { color: COLORS.white, fontSize: 16, fontWeight: '700' },
+  stageCategoryTiny: {
+    fontFamily: FONTS.pixel,
+    fontSize: 8,
+    letterSpacing: 1,
+  },
+  title: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontWeight: '900',
+    fontSize: 16,
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
+  },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  pauseIcon: { color: COLORS.yellow, fontSize: 13, fontWeight: '800' },
 
   globalTimerBox: {
-    backgroundColor: 'rgba(255,255,255,0.05)',
-    borderWidth: 1,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1.5,
     paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 10,
+    borderRadius: 2,
   },
-  globalTimerText: { color: 'white', fontWeight: '900', fontSize: 22 },
-
-  pauseOverlay: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0, bottom: 0,
-    backgroundColor: 'rgba(0,0,0,0.7)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    zIndex: 50,
-  },
-  pauseOverlayText: {
-    color: '#FFD700',
-    fontSize: 36,
-    fontWeight: '900',
-    letterSpacing: 6,
+  globalTimerText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontWeight: '800',
+    fontSize: 16,
+    letterSpacing: 0.8,
   },
 
-  chart: { width: SW * 0.92, height: CH, position: 'relative' },
+  chartFrame: {
+    height: CH,
+    position: 'relative',
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    overflow: 'hidden',
+    ...SHAPES.tile,
+  },
 
   ball: {
     position: 'absolute',
@@ -833,45 +1320,63 @@ const s = StyleSheet.create({
     borderRadius: 14,
     justifyContent: 'center',
     alignItems: 'center',
-    borderWidth: 1.5,
+    borderWidth: 2,
     zIndex: 10,
-    marginLeft: -10,
+    marginLeft: -14,
     overflow: 'hidden',
   },
   ballImg: { width: '100%', height: '100%', borderRadius: 999 },
-  bt: { fontSize: 9, fontWeight: '900', color: 'white' },
+  bt: { fontFamily: FONTS.mono, fontSize: 10, fontWeight: '800' },
 
   pifPafZone: {
     position: 'absolute',
-    top: 6, right: 6,
-    backgroundColor: 'rgba(0,0,0,0.75)',
-    padding: 7,
-    borderRadius: 10,
+    top: 6,
+    right: 6,
+    backgroundColor: 'rgba(10, 10, 10, 0.9)',
+    padding: 6,
     borderWidth: 1,
-    borderColor: 'rgba(255,215,0,0.4)',
+    borderColor: COLORS.yellow,
     maxWidth: 160,
+    ...SHAPES.badge,
   },
-  pifPafZoneTitle: { color: '#FFD700', fontSize: 9, fontWeight: '900', marginBottom: 4, textAlign: 'center' },
+  pifPafZoneTitle: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.yellow,
+    fontSize: 8,
+    marginBottom: 4,
+    textAlign: 'center',
+  },
   pifPafZoneContent: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 3 },
   ballMini: {
-    width: 18, height: 18, borderRadius: 9,
-    justifyContent: 'center', alignItems: 'center',
-    borderWidth: 1, borderColor: 'rgba(255,255,255,0.5)',
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: COLORS.white,
     overflow: 'hidden',
   },
-  btMini: { fontSize: 7, fontWeight: '900', color: 'white' },
+  btMini: { fontFamily: FONTS.mono, fontSize: 8, fontWeight: '800' },
 
   podiumButton: {
-    backgroundColor: '#FFD700',
+    backgroundColor: COLORS.yellow,
     paddingVertical: 6,
     paddingHorizontal: 14,
-    borderRadius: 20,
-    marginBottom: 4,
+    marginBottom: 6,
     alignSelf: 'center',
+    ...SHAPES.badge,
   },
-  podiumButtonText: { color: '#000', fontWeight: '900', fontSize: 12 },
+  podiumButtonText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.ink,
+    fontWeight: '800',
+    fontSize: 11,
+    letterSpacing: 1,
+  },
 
   stBar: {
+    width: '100%',
     paddingVertical: 8,
     paddingHorizontal: 16,
     alignItems: 'center',
@@ -879,113 +1384,241 @@ const s = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
   },
-  stT: { color: 'white', fontWeight: '900', fontSize: 15, letterSpacing: 1 },
+  stT: {
+    fontFamily: FONTS.mono,
+    fontWeight: '800',
+    fontSize: 12,
+    letterSpacing: 1,
+  },
+  endElimBtn: {
+    backgroundColor: COLORS.red,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    ...SHAPES.badge,
+  },
+  endElimBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontWeight: '800',
+    fontSize: 10,
+    letterSpacing: 1,
+  },
 
-  list: { flex: 1 },
+  list: { flex: 1, width: '100%' },
 
-  // Carte joueur
+  // Carte coureur FLCS
   card: {
-    flex: 1,
-    margin: 5,
-    borderRadius: 12,
     overflow: 'hidden',
-    borderWidth: 1,
+    borderWidth: 1.5,
+    ...SHAPES.tile,
   },
   progressBarBg: {
-    height: 3,
+    height: 4,
     backgroundColor: 'rgba(255,255,255,0.08)',
     width: '100%',
   },
   progressBarFill: {
-    height: 3,
-    borderRadius: 0,
+    height: 4,
   },
-  cardAction: { flex: 1, padding: 8, justifyContent: 'space-between' },
+  cardAction: { flex: 1, padding: 7, justifyContent: 'space-between' },
 
-  topRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  cardPhoto: { borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)' },
-  cardAvatar: { justifyContent: 'center', alignItems: 'center' },
-  cardAvatarText: { color: '#000', fontWeight: '900' },
-  pseudo: { color: 'white', fontWeight: '900', flex: 1 },
-  posText: { fontWeight: '900' },
+  topRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  cardPhoto: { borderWidth: 1, borderRadius: 3 },
+  cardAvatar: { justifyContent: 'center', alignItems: 'center', borderRadius: 2 },
+  cardAvatarText: { fontFamily: FONTS.mono, fontWeight: '800' },
+  pseudo: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    flex: 1,
+  },
+  posText: { fontFamily: FONTS.mono, fontWeight: '800' },
 
   centerBlock: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  timerBig: { color: 'white', fontWeight: '900', letterSpacing: 0.5 },
+  timerBig: {
+    fontFamily: FONTS.mono,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
 
-  bottomRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' },
+  bottomRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-end',
+    minHeight: 28,
+  },
   vomiMini: { paddingHorizontal: 2, paddingVertical: 1 },
   bottomInfo: { alignItems: 'flex-end', gap: 2 },
   lvlBadge: {
-    color: '#000',
-    fontWeight: '900',
-    paddingHorizontal: 5,
+    fontFamily: FONTS.mono,
+    fontWeight: '800',
+    fontSize: 9,
+    paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 4,
+    borderRadius: 2,
     overflow: 'hidden',
+    letterSpacing: 0.5,
   },
-  beerCount: { color: 'rgba(255,255,255,0.6)' },
+  beerCount: { color: 'rgba(255,255,255,0.75)', fontSize: 9 },
 
-  reviveBtn: { backgroundColor: '#FFD700', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
-  reviveText: { color: 'black', fontWeight: 'bold' },
+  reviveBtn: {
+    backgroundColor: COLORS.yellow,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    ...SHAPES.badge,
+  },
+  reviveText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.ink,
+    fontWeight: '800',
+    fontSize: 10,
+    letterSpacing: 0.8,
+  },
 
-  // Modals
-  mBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.92)', justifyContent: 'center', alignItems: 'center' },
-  mBox: {
-    width: '82%',
-    backgroundColor: '#111',
-    padding: 22,
-    borderRadius: 20,
+  // Modals & Pause Overlay unifiés FLCS
+  pauseOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.9)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 100,
+    padding: 20,
+  },
+  mBg: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.9)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  modalShell: {
+    width: '100%',
+    maxWidth: 400,
+    backgroundColor: COLORS.surface,
     borderWidth: 1,
-    borderColor: '#222',
+    borderColor: COLORS.borderStrong,
+    overflow: 'hidden',
+    ...SHAPES.cardLg,
+  },
+  modalBanner: {
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
   },
-  mT: { color: 'white', fontSize: 22, fontWeight: '900', textAlign: 'center', marginBottom: 16 },
-  mBtn: {
-    backgroundColor: '#FFD700',
-    padding: 12,
-    borderRadius: 12,
-    marginVertical: 4,
-    width: 160,
+  modalBannerText: {
+    fontFamily: FONTS.pixel,
+    fontSize: 11,
+    letterSpacing: 1,
+  },
+  modalInner: {
+    padding: 20,
     alignItems: 'center',
   },
-  mBtnT: { textAlign: 'center', fontWeight: '900', color: 'black', fontSize: 14 },
+  mT: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 22,
+    fontWeight: '900',
+    textAlign: 'center',
+    letterSpacing: -0.2,
+    marginBottom: 8,
+  },
+  mHighlight: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 20,
+    fontWeight: '900',
+    textTransform: 'uppercase',
+    textAlign: 'center',
+    marginBottom: 6,
+  },
+  mSub: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    marginBottom: 18,
+    fontSize: 13,
+    lineHeight: 19,
+  },
 
+  pifSectionLabel: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontWeight: '800',
+    marginBottom: 8,
+    fontSize: 10,
+    letterSpacing: 1.2,
+  },
   pifPafPlayerCard: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    backgroundColor: '#1a1a1a',
-    padding: 12,
-    borderRadius: 10,
-    marginBottom: 8,
+    backgroundColor: COLORS.bgDeep,
+    padding: 10,
+    marginBottom: 6,
     borderWidth: 1,
-    borderColor: '#2a2a2a',
+    borderColor: COLORS.border,
+    ...SHAPES.badge,
   },
-  pifPafPlayerInfo: { flexDirection: 'row', alignItems: 'center', flex: 1 },
-  pifPafPlayerPhoto: { width: 36, height: 36, borderRadius: 18, marginRight: 10 },
+  pifPafPlayerInfo: { flexDirection: 'row', alignItems: 'center', flex: 1, gap: 10 },
+  pifPafPlayerPhoto: { width: 32, height: 32, borderRadius: 3 },
   pifPafPlayerAvatar: {
-    width: 36, height: 36, borderRadius: 18,
-    backgroundColor: '#333',
-    justifyContent: 'center', alignItems: 'center',
-    marginRight: 10,
+    width: 32,
+    height: 32,
+    backgroundColor: COLORS.surfaceElevated,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: 2,
   },
-  pifPafPlayerAvatarText: { color: 'white', fontWeight: 'bold', fontSize: 14 },
-  pifPafPlayerName: { fontSize: 15, fontWeight: 'bold', color: '#FFF', flex: 1 },
-  pifPafRankBadge: {
-    backgroundColor: '#FFD700',
-    width: 36, height: 36, borderRadius: 18,
-    justifyContent: 'center', alignItems: 'center', marginRight: 10,
+  pifPafPlayerAvatarText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontWeight: '800',
+    fontSize: 12,
   },
-  pifPafRankText: { color: '#000', fontWeight: '900', fontSize: 14 },
+  pifPafPlayerName: {
+    fontFamily: FONTS.display,
+    fontSize: 14,
+    fontWeight: '800',
+    color: COLORS.white,
+    textTransform: 'uppercase',
+    flex: 1,
+  },
+  pifPlus: {
+    fontFamily: FONTS.mono,
+    color: COLORS.yellow,
+    fontSize: 20,
+    fontWeight: '800',
+    paddingHorizontal: 6,
+  },
   pifPafRankedCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#161616',
-    padding: 10,
-    borderRadius: 10,
+    backgroundColor: COLORS.bgDeep,
+    padding: 9,
     marginBottom: 6,
     borderWidth: 1,
-    borderColor: '#FFD70055',
-    gap: 6,
+    borderColor: COLORS.yellow,
+    gap: 8,
+    ...SHAPES.badge,
+  },
+  reorderBtn: {
+    width: 28,
+    height: 28,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: 2,
+  },
+  reorderBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 14,
+    fontWeight: '800',
   },
 });

@@ -1,20 +1,47 @@
-import React from 'react';
-import { NavigationContainer } from '@react-navigation/native';
+import React, { useEffect } from 'react';
+import { Platform } from 'react-native';
+import { NavigationContainer, DarkTheme } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
 import HomeScreen from './src/screens/HomeScreen.js';
 import PlayersScreen from './src/screens/PlayersScreen.js';
 import StageSelectionScreen from './src/screens/StageSelectionScreen.js';
 import GameScreen from './src/screens/GameScreen.js';
-import PodiumScreen from './src/screens/PodiumScreen.js'; // <--- IMPORT
+import PodiumScreen from './src/screens/PodiumScreen.js';
+import { COLORS, injectWebFlandersStyles } from './src/theme/flandersTheme.js';
+
 const Stack = createNativeStackNavigator();
 
+const FLANDERS_NAV_THEME = {
+  ...DarkTheme,
+  colors: {
+    ...DarkTheme.colors,
+    background: COLORS.bg,
+    card: COLORS.surface,
+    text: COLORS.textPrimary,
+    border: COLORS.border,
+    primary: COLORS.yellow,
+  },
+};
+
+injectWebFlandersStyles();
+
 export default function App() {
+  useEffect(() => {
+    injectWebFlandersStyles();
+  }, []);
+
   return (
-    <>
-      <NavigationContainer>
-        <Stack.Navigator screenOptions={{ headerShown: false }}>
+    <SafeAreaProvider>
+      <NavigationContainer theme={FLANDERS_NAV_THEME}>
+        <Stack.Navigator
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: COLORS.bg },
+          }}
+        >
           <Stack.Screen name="Home" component={HomeScreen} />
           <Stack.Screen name="Players" component={PlayersScreen} />
           <Stack.Screen name="StageSelection" component={StageSelectionScreen} />
@@ -22,8 +49,12 @@ export default function App() {
           <Stack.Screen name="Podium" component={PodiumScreen} />
         </Stack.Navigator>
       </NavigationContainer>
-      <Analytics />
-      <SpeedInsights />
-    </>
+      {Platform.OS === 'web' && (
+        <>
+          <Analytics />
+          <SpeedInsights />
+        </>
+      )}
+    </SafeAreaProvider>
   );
 }

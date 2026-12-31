@@ -1,5 +1,5 @@
 // src/screens/PlayersScreen.js
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,21 +9,68 @@ import {
   TextInput,
   Modal,
   StatusBar,
-  Alert,
   Image,
   Animated,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
+import { loadPlayers, savePlayers } from '../utils/storage';
+import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
+import {
+  BroadcastHeader,
+  SectorBadge,
+  MetaPill,
+  FlandersButton,
+  CobbleRibbon,
+} from '../components/FlandersUI';
 
 const MAX_PLAYERS = 14;
+const MAX_NAME_LENGTH = 24;
 
 export default function PlayersScreen({ navigation }) {
+  const insets = useSafeAreaInsets();
   const [players, setPlayers] = useState([]);
+  const [hydrated, setHydrated] = useState(false);
+
   const [modalVisible, setModalVisible] = useState(false);
+  const [editingPlayerId, setEditingPlayerId] = useState(null);
   const [newPlayerName, setNewPlayerName] = useState('');
   const [newPlayerPhoto, setNewPlayerPhoto] = useState(null);
+  const [feedbackMsg, setFeedbackMsg] = useState(null);
+  const [confirmClearVisible, setConfirmClearVisible] = useState(false);
 
   const shakeAnim = useRef(new Animated.Value(0)).current;
+  const feedbackTimerRef = useRef(null);
+
+  useEffect(() => {
+    let mounted = true;
+    loadPlayers().then((saved) => {
+      if (mounted) {
+        if (saved.length > 0) setPlayers(saved.slice(0, MAX_PLAYERS));
+        setHydrated(true);
+      }
+    });
+    return () => {
+      mounted = false;
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hydrated) {
+      savePlayers(players);
+    }
+  }, [players, hydrated]);
+
+  const showNotice = (msg) => {
+    setFeedbackMsg(msg);
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => {
+      setFeedbackMsg(null);
+    }, 3200);
+  };
 
   const shake = () => {
     Animated.sequence([
@@ -35,204 +82,381 @@ export default function PlayersScreen({ navigation }) {
   };
 
   const pickPhoto = async () => {
-    const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') {
-      Alert.alert('Permission refusée', "Autorise l'accès à la caméra.");
-      return;
-    }
-    const res = await ImagePicker.launchCameraAsync({ quality: 0.7, allowsEditing: true, aspect: [1, 1] });
-    if (!res.canceled) {
-      const uri = res.assets?.[0]?.uri;
-      if (uri) setNewPlayerPhoto(uri);
+    try {
+      const { status } = await ImagePicker.requestCameraPermissionsAsync();
+      if (status !== 'granted') {
+        showNotice("Autorise l'accès à la caméra pour prendre une photo.");
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({
+        quality: 0.6,
+        allowsEditing: true,
+        aspect: [1, 1],
+      });
+      if (!res.canceled) {
+        const uri = res.assets?.[0]?.uri;
+        if (uri) setNewPlayerPhoto(uri);
+      }
+    } catch (err) {
+      console.warn('pickPhoto error:', err);
+      showNotice('Caméra indisponible sur cet appareil.');
     }
   };
 
   const pickFromGallery = async () => {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== 'granted') {
-      Alert.alert('Permission refusée', "Autorise l'accès aux photos.");
+    try {
+      if (Platform.OS !== 'web') {
+        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (status !== 'granted') {
+          showNotice("Autorise l'accès aux photos dans les réglages.");
+          return;
+        }
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        quality: 0.6,
+        allowsEditing: true,
+        aspect: [1, 1],
+      });
+      if (!res.canceled) {
+        const uri = res.assets?.[0]?.uri;
+        if (uri) setNewPlayerPhoto(uri);
+      }
+    } catch (err) {
+      console.warn('pickFromGallery error:', err);
+      showNotice("Impossible d'ouvrir la galerie.");
+    }
+  };
+
+  const openAddModal = () => {
+    if (players.length >= MAX_PLAYERS) {
+      showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
       return;
     }
-    const res = await ImagePicker.launchImageLibraryAsync({ quality: 0.7, allowsEditing: true, aspect: [1, 1] });
-    if (!res.canceled) {
-      const uri = res.assets?.[0]?.uri;
-      if (uri) setNewPlayerPhoto(uri);
-    }
+    setEditingPlayerId(null);
+    setNewPlayerName('');
+    setNewPlayerPhoto(null);
+    setModalVisible(true);
+  };
+
+  const openEditModal = (player) => {
+    setEditingPlayerId(player.id);
+    setNewPlayerName(player.name);
+    setNewPlayerPhoto(player.photo || null);
+    setModalVisible(true);
   };
 
   const closeModal = () => {
     setModalVisible(false);
+    setEditingPlayerId(null);
     setNewPlayerName('');
     setNewPlayerPhoto(null);
   };
 
-  const handleAddPlayer = () => {
-    if (players.length >= MAX_PLAYERS) {
-      Alert.alert('Limite atteinte', `Maximum ${MAX_PLAYERS} joueurs.`);
+  const handleSavePlayer = () => {
+    const trimmed = newPlayerName.trim();
+    if (!trimmed) {
+      shake();
+      return;
+    }
+
+    if (editingPlayerId) {
+      setPlayers((curr) =>
+        curr.map((p) =>
+          p.id === editingPlayerId ? { ...p, name: trimmed, photo: newPlayerPhoto } : p
+        )
+      );
       closeModal();
       return;
     }
-    if (newPlayerName.trim().length > 0) {
-      const newPlayer = {
-        id: Date.now().toString(),
-        name: newPlayerName.trim(),
-        photo: newPlayerPhoto,
-      };
-      setPlayers([...players, newPlayer]);
+
+    if (players.length >= MAX_PLAYERS) {
+      showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
       closeModal();
-    } else {
-      shake();
+      return;
     }
+
+    const newPlayer = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: trimmed,
+      photo: newPlayerPhoto,
+    };
+    setPlayers((curr) => [...curr, newPlayer]);
+    closeModal();
   };
 
   const handleContinue = () => {
     if (players.length < 2) {
-      Alert.alert('Pas assez de coureurs', 'Il faut au moins 2 joueurs pour lancer la course !');
+      showNotice('Il faut au moins 2 coureurs pour lancer la course !');
       return;
     }
     navigation.navigate('StageSelection', { players });
   };
 
   const removePlayer = (id) => {
-    setPlayers(players.filter((p) => p.id !== id));
+    setPlayers((curr) => curr.filter((p) => p.id !== id));
+  };
+
+  const clearAllPlayers = () => {
+    setPlayers([]);
+    setConfirmClearVisible(false);
   };
 
   const canAdd = players.length < MAX_PLAYERS;
   const fillRatio = players.length / MAX_PLAYERS;
+  const countStr = `${String(players.length).padStart(2, '0')} / ${MAX_PLAYERS}`;
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle="light-content" backgroundColor={COLORS.bg} />
 
-      {/* HEADER */}
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-          <Text style={styles.backButtonText}>← Accueil</Text>
-        </TouchableOpacity>
-        <Text style={styles.title}>AJOUTEZ VOS</Text>
-        <Text style={styles.subtitle}>COUREURS</Text>
-
-        {/* Barre de remplissage */}
-        <View style={styles.fillBarBg}>
-          <View style={[styles.fillBarFill, { width: `${fillRatio * 100}%` }]} />
+      {/* HEADER UNIFIÉ FLANDERS CLASSICS */}
+      <BroadcastHeader
+        eyebrow="STARTLIST"
+        title="COUREURS"
+        subtitle={
+          players.length > 0
+            ? 'Sélectionne un dossard pour modifier son nom ou sa photo'
+            : 'Ajoute entre 2 et 14 coureurs sur la grille de départ'
+        }
+        accentColor={COLORS.yellow}
+        onBack={() => navigation.goBack()}
+        backLabel="ACCUEIL"
+        topInset={insets.top}
+        rightAction={
+          players.length > 0 ? (
+            <TouchableOpacity onPress={() => setConfirmClearVisible(true)} style={styles.clearAllBtn}>
+              <Text style={styles.clearAllText}>EFFACER</Text>
+            </TouchableOpacity>
+          ) : null
+        }
+      >
+        <View style={styles.progressSection}>
+          <View style={styles.progressMetaRow}>
+            <MetaPill text={`${countStr} ENGAGÉS`} color={COLORS.yellow} />
+            <Text style={styles.minHint}>MIN. 02 COUREURS</Text>
+          </View>
+          <View style={styles.fillBarBg}>
+            <View style={[styles.fillBarFill, { width: `${fillRatio * 100}%` }]} />
+          </View>
         </View>
-        <Text style={styles.countText}>{players.length} / {MAX_PLAYERS} coureurs</Text>
-      </View>
+      </BroadcastHeader>
 
-      {/* LISTE */}
+      {/* NOTIFICATION */}
+      {feedbackMsg && (
+        <View style={styles.noticeWrap}>
+          <View style={styles.noticeBanner}>
+            <SectorBadge type="bolt" size={20} bgColor={COLORS.orange} />
+            <Text style={styles.noticeText}>{feedbackMsg}</Text>
+          </View>
+        </View>
+      )}
+
+      {/* LISTE DES COUREURS (style secteurs Tour des Flandres Image 1) */}
       <View style={styles.listContainer}>
         {players.length === 0 ? (
           <View style={styles.emptyContainer}>
-            <Text style={styles.emptyEmoji}>🚴</Text>
-            <Text style={styles.emptyText}>Aucun coureur sur la grille...</Text>
-            <Text style={styles.emptyHint}>Appuie sur + pour ajouter des joueurs</Text>
+            <View style={styles.emptyCard}>
+              <SectorBadge type="cobble" size={40} bgColor={COLORS.yellow} style={{ marginBottom: 14 }} />
+              <Text style={styles.emptyEyebrow}>GRILLE VIDE</Text>
+              <Text style={styles.emptyText}>Aucun coureur inscrit au départ</Text>
+              <Text style={styles.emptyHint}>
+                Ajoute au moins 2 participants pour composer le peloton.
+              </Text>
+              <FlandersButton
+                label="+  AJOUTER UN COUREUR"
+                onPress={openAddModal}
+                bgColor={COLORS.yellow}
+                style={{ marginTop: 18, width: '100%' }}
+              />
+            </View>
           </View>
         ) : (
           <FlatList
             data={players}
             keyExtractor={(item) => item.id}
-            contentContainerStyle={{ paddingBottom: 16 }}
-            renderItem={({ item, index }) => (
-              <View style={styles.playerCard}>
-                <View style={styles.playerLeft}>
-                  <View style={styles.numberBadge}>
-                    <Text style={styles.numberText}>{index + 1}</Text>
-                  </View>
-                  {item.photo ? (
-                    <Image source={{ uri: item.photo }} style={styles.playerPhoto} />
-                  ) : (
-                    <View style={styles.playerPhotoPlaceholder}>
-                      <Text style={styles.playerInitial}>{item.name.charAt(0).toUpperCase()}</Text>
+            contentContainerStyle={styles.listContent}
+            showsVerticalScrollIndicator={false}
+            renderItem={({ item, index }) => {
+              const dossard = String(index + 1).padStart(2, '0');
+              return (
+                <View style={styles.playerCard}>
+                  <TouchableOpacity
+                    style={styles.playerLeft}
+                    onPress={() => openEditModal(item)}
+                    activeOpacity={0.78}
+                  >
+                    <SectorBadge
+                      type="number"
+                      label={dossard}
+                      size={32}
+                      bgColor={COLORS.yellow}
+                      inkColor={COLORS.ink}
+                    />
+                    {item.photo ? (
+                      <Image source={{ uri: item.photo }} style={styles.playerPhoto} />
+                    ) : (
+                      <View style={styles.playerPhotoPlaceholder}>
+                        <Text style={styles.playerInitial}>
+                          {item.name.charAt(0).toUpperCase()}
+                        </Text>
+                      </View>
+                    )}
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.playerName} numberOfLines={1}>
+                        {item.name}
+                      </Text>
+                      <Text style={styles.playerSub}>DOSSARD #{dossard} • ÉDITER</Text>
                     </View>
-                  )}
-                  <Text style={styles.playerName} numberOfLines={1}>{item.name}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.deleteBtn}
+                    onPress={() => removePlayer(item.id)}
+                    accessibilityLabel={`Retirer ${item.name}`}
+                  >
+                    <Text style={styles.deleteBtnText}>✕</Text>
+                  </TouchableOpacity>
                 </View>
-                <TouchableOpacity style={styles.deleteBtn} onPress={() => removePlayer(item.id)}>
-                  <Text style={styles.deleteBtnText}>✕</Text>
-                </TouchableOpacity>
-              </View>
-            )}
+              );
+            }}
           />
         )}
       </View>
 
-      {/* FOOTER */}
-      <View style={styles.footer}>
-        <TouchableOpacity
-          style={[styles.addButton, !canAdd && styles.addButtonDisabled]}
-          onPress={() => {
-            if (!canAdd) {
-              Alert.alert('Limite atteinte', `Maximum ${MAX_PLAYERS} joueurs.`);
-              return;
-            }
-            setModalVisible(true);
-          }}
-        >
-          <Text style={[styles.addButtonText, !canAdd && { color: '#333' }]}>+</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.continueButton, players.length < 2 && styles.disabledButton]}
-          onPress={handleContinue}
-          disabled={players.length < 2}
-        >
-          <Text style={[styles.continueButtonText, players.length < 2 && { color: '#333' }]}>
-            CONTINUER →
-          </Text>
-        </TouchableOpacity>
+      {/* FOOTER UNIFIÉ */}
+      <View style={[styles.footerOuter, { paddingBottom: Math.max(insets.bottom + 12, 16) }]}>
+        <View style={styles.footerInner}>
+          <FlandersButton
+            label="+  COUREUR"
+            onPress={openAddModal}
+            disabled={!canAdd}
+            variant="outline"
+            bgColor={COLORS.yellow}
+            style={styles.addBtn}
+          />
+          <FlandersButton
+            label="CHOISIR L'ÉTAPE  →"
+            onPress={handleContinue}
+            disabled={players.length < 2}
+            bgColor={COLORS.yellow}
+            style={styles.continueBtn}
+          />
+        </View>
       </View>
 
-      {/* MODAL AJOUT */}
-      <Modal animationType="slide" transparent={true} visible={modalVisible} onRequestClose={closeModal}>
+      {/* MODAL AJOUT / ÉDITION */}
+      <Modal animationType="fade" transparent={true} visible={modalVisible} onRequestClose={closeModal}>
         <View style={styles.modalOverlay}>
-          <Animated.View style={[styles.modalContent, { transform: [{ translateX: shakeAnim }] }]}>
-            <Text style={styles.modalTitle}>NOM DU COUREUR</Text>
+          <KeyboardAvoidingView
+            style={styles.modalKeyboardWrap}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          >
+            <Animated.View style={[styles.modalContent, { transform: [{ translateX: shakeAnim }] }]}>
+              <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
+              <View style={styles.modalBody}>
+                <Text style={styles.modalEyebrow}>
+                  {editingPlayerId ? 'ÉDITION DOSSARD' : 'NOUVEL ENGAGÉ'}
+                </Text>
+                <Text style={styles.modalTitle}>
+                  {editingPlayerId ? 'MODIFIER LE COUREUR' : 'AJOUTER UN COUREUR'}
+                </Text>
 
-            <TextInput
-              style={styles.input}
-              placeholder="Ex: Michi_666"
-              placeholderTextColor="rgba(255, 215, 0, 0.3)"
-              value={newPlayerName}
-              onChangeText={setNewPlayerName}
-              autoFocus={true}
-              onSubmitEditing={handleAddPlayer}
-              returnKeyType="done"
-            />
+                <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
+                <TextInput
+                  style={styles.input}
+                  placeholder="Ex: Michi_666"
+                  placeholderTextColor={COLORS.textMuted}
+                  value={newPlayerName}
+                  onChangeText={setNewPlayerName}
+                  maxLength={MAX_NAME_LENGTH}
+                  autoFocus={true}
+                  onSubmitEditing={handleSavePlayer}
+                  returnKeyType="done"
+                />
 
-            {/* PHOTO */}
-            <View style={styles.photoSection}>
-              <View style={styles.photoPreview}>
-                {newPlayerPhoto ? (
-                  <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
-                ) : (
-                  <Text style={styles.photoPlaceholderText}>📸</Text>
-                )}
+                {/* PHOTO */}
+                <Text style={styles.inputLabel}>PORTRAIT (OPTIONNEL)</Text>
+                <View style={styles.photoSection}>
+                  <View style={styles.photoPreview}>
+                    {newPlayerPhoto ? (
+                      <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
+                    ) : (
+                      <Text style={styles.photoPlaceholderText}>
+                        {newPlayerName.trim() ? newPlayerName.trim().charAt(0).toUpperCase() : '?'}
+                      </Text>
+                    )}
+                  </View>
+                  <View style={styles.photoButtons}>
+                    {Platform.OS !== 'web' && (
+                      <TouchableOpacity style={styles.photoBtn} onPress={pickPhoto}>
+                        <Text style={styles.photoBtnText}>CAMÉRA</Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity style={styles.photoBtn} onPress={pickFromGallery}>
+                      <Text style={styles.photoBtnText}>
+                        {Platform.OS === 'web' ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
+                      </Text>
+                    </TouchableOpacity>
+                    {newPlayerPhoto && (
+                      <TouchableOpacity
+                        style={[styles.photoBtn, { borderColor: COLORS.red }]}
+                        onPress={() => setNewPlayerPhoto(null)}
+                      >
+                        <Text style={[styles.photoBtnText, { color: COLORS.red }]}>✕ SUPPRIMER</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </View>
+
+                {/* BOUTONS */}
+                <View style={styles.modalButtons}>
+                  <FlandersButton
+                    label="ANNULER"
+                    onPress={closeModal}
+                    variant="ghost"
+                    style={{ flex: 1 }}
+                  />
+                  <FlandersButton
+                    label={editingPlayerId ? 'ENREGISTRER' : 'AJOUTER  →'}
+                    onPress={handleSavePlayer}
+                    bgColor={COLORS.yellow}
+                    style={{ flex: 1.3 }}
+                  />
+                </View>
               </View>
-              <View style={styles.photoButtons}>
-                <TouchableOpacity style={styles.photoBtn} onPress={pickPhoto}>
-                  <Text style={styles.photoBtnText}>📷 Caméra</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.photoBtn} onPress={pickFromGallery}>
-                  <Text style={styles.photoBtnText}>🖼 Galerie</Text>
-                </TouchableOpacity>
-                {newPlayerPhoto && (
-                  <TouchableOpacity style={[styles.photoBtn, { borderColor: '#e74c3c' }]} onPress={() => setNewPlayerPhoto(null)}>
-                    <Text style={[styles.photoBtnText, { color: '#e74c3c' }]}>✕ Supprimer</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
+            </Animated.View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
 
-            {/* BOUTONS */}
+      {/* MODAL CONFIRMATION TOUT EFFACER */}
+      <Modal
+        animationType="fade"
+        transparent={true}
+        visible={confirmClearVisible}
+        onRequestClose={() => setConfirmClearVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.confirmBox}>
+            <Text style={[styles.modalEyebrow, { color: COLORS.red }]}>ACTION IRRÉVERSIBLE</Text>
+            <Text style={styles.modalTitle}>EFFACER LA STARTLIST ?</Text>
+            <Text style={styles.confirmDesc}>
+              Les {players.length} coureurs engagés seront retirés de la grille de départ.
+            </Text>
             <View style={styles.modalButtons}>
-              <TouchableOpacity onPress={closeModal} style={styles.cancelButton}>
-                <Text style={styles.cancelButtonText}>Annuler</Text>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={handleAddPlayer} style={styles.validateButton}>
-                <Text style={styles.validateButtonText}>Ajouter 🚴</Text>
-              </TouchableOpacity>
+              <FlandersButton
+                label="ANNULER"
+                onPress={() => setConfirmClearVisible(false)}
+                variant="ghost"
+                style={{ flex: 1 }}
+              />
+              <FlandersButton
+                label="EFFACER"
+                onPress={clearAllPlayers}
+                bgColor={COLORS.red}
+                style={{ flex: 1 }}
+              />
             </View>
-          </Animated.View>
+          </View>
         </View>
       </Modal>
     </View>
@@ -240,162 +464,344 @@ export default function PlayersScreen({ navigation }) {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#050505', paddingTop: 50 },
+  container: { flex: 1, backgroundColor: COLORS.bg },
 
-  header: {
-    paddingHorizontal: 22,
-    marginBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#111',
-    paddingBottom: 16,
+  clearAllBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.surface,
+    ...SHAPES.badge,
   },
-  backButton: { marginBottom: 10, alignSelf: 'flex-start' },
-  backButtonText: { color: '#666', fontSize: 15 },
-  title: { fontSize: 18, color: '#888', fontWeight: '300', letterSpacing: 1 },
-  subtitle: {
-    fontSize: 40,
-    color: '#FFD700',
+  clearAllText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+  },
+  progressSection: {
+    marginTop: 14,
+    gap: 8,
+  },
+  progressMetaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  minHint: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+  },
+  fillBarBg: {
+    height: 4,
+    backgroundColor: COLORS.surfaceElevated,
+    overflow: 'hidden',
+  },
+  fillBarFill: {
+    height: 4,
+    backgroundColor: COLORS.yellow,
+  },
+
+  noticeWrap: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 12,
+  },
+  noticeBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.orange,
+    ...SHAPES.tile,
+  },
+  noticeText: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 13,
+    fontWeight: '700',
+    flex: 1,
+  },
+
+  listContainer: {
+    flex: 1,
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+  },
+  listContent: {
+    paddingTop: 14,
+    paddingBottom: 20,
+    gap: 8,
+  },
+
+  emptyContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 30,
+  },
+  emptyCard: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 26,
+    alignItems: 'center',
+    ...SHAPES.card,
+  },
+  emptyEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.yellow,
+    fontSize: 11,
+    letterSpacing: 1.5,
+    marginBottom: 6,
+  },
+  emptyText: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 18,
     fontWeight: '900',
-    fontStyle: 'italic',
-    textTransform: 'uppercase',
-    lineHeight: 42,
-    marginBottom: 12,
+    textAlign: 'center',
+    marginBottom: 6,
   },
-  fillBarBg: { height: 4, backgroundColor: '#111', borderRadius: 2, marginBottom: 6, overflow: 'hidden' },
-  fillBarFill: { height: 4, backgroundColor: '#FFD700', borderRadius: 2 },
-  countText: { color: '#444', fontSize: 11, letterSpacing: 1, textTransform: 'uppercase' },
-
-  listContainer: { flex: 1, paddingHorizontal: 16 },
-
-  emptyContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingBottom: 60 },
-  emptyEmoji: { fontSize: 52, marginBottom: 12 },
-  emptyText: { color: '#333', fontSize: 16, fontStyle: 'italic', marginBottom: 6 },
-  emptyHint: { color: '#222', fontSize: 13 },
+  emptyHint: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 19,
+  },
 
   playerCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#0d0d0d',
-    padding: 12,
-    borderRadius: 14,
-    marginBottom: 8,
+    backgroundColor: COLORS.surface,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
     borderWidth: 1,
-    borderColor: '#1a1a1a',
+    borderColor: COLORS.border,
+    ...SHAPES.tile,
   },
-  playerLeft: { flexDirection: 'row', alignItems: 'center', flex: 1 },
-  numberBadge: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    backgroundColor: '#FFD700',
+  playerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    gap: 12,
+  },
+  playerPhoto: {
+    width: 38,
+    height: 38,
+    ...SHAPES.badge,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+  },
+  playerPhotoPlaceholder: {
+    width: 38,
+    height: 38,
+    backgroundColor: COLORS.surfaceElevated,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 10,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    ...SHAPES.badge,
   },
-  numberText: { fontWeight: '900', color: '#000', fontSize: 12 },
-  playerPhoto: { width: 36, height: 36, borderRadius: 18, marginRight: 12 },
-  playerPhotoPlaceholder: {
-    width: 36, height: 36, borderRadius: 18,
-    backgroundColor: '#1a1a1a',
-    justifyContent: 'center', alignItems: 'center',
-    marginRight: 12,
-    borderWidth: 1, borderColor: '#2a2a2a',
+  playerInitial: {
+    fontFamily: FONTS.display,
+    color: COLORS.yellow,
+    fontWeight: '900',
+    fontSize: 16,
   },
-  playerInitial: { color: '#FFD700', fontWeight: '900', fontSize: 15 },
-  playerName: { flex: 1, color: 'white', fontSize: 16, fontWeight: 'bold' },
-  deleteBtn: { padding: 8 },
-  deleteBtnText: { color: '#333', fontSize: 16 },
-
-  footer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  playerName: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 16,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  playerSub: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+    letterSpacing: 0.8,
+  },
+  deleteBtn: {
+    width: 34,
+    height: 34,
+    justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 18,
-    backgroundColor: '#050505',
-    borderTopWidth: 1,
-    borderTopColor: '#111',
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    ...SHAPES.badge,
+    marginLeft: 10,
   },
-  addButton: {
-    width: 58, height: 58, borderRadius: 29,
-    backgroundColor: '#111',
-    justifyContent: 'center', alignItems: 'center',
-    borderWidth: 1.5, borderColor: '#FFD700',
+  deleteBtnText: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    fontWeight: '700',
   },
-  addButtonDisabled: { borderColor: '#222' },
-  addButtonText: { fontSize: 34, color: '#FFD700', marginTop: -3, fontWeight: '300' },
 
-  continueButton: {
-    backgroundColor: '#FFD700',
-    paddingVertical: 14,
-    paddingHorizontal: 28,
-    borderRadius: 30,
+  footerOuter: {
+    backgroundColor: COLORS.bg,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+    paddingTop: 14,
+    paddingHorizontal: 20,
   },
-  disabledButton: { backgroundColor: '#111', borderWidth: 1, borderColor: '#1a1a1a' },
-  continueButtonText: { color: '#000', fontWeight: '900', fontSize: 16, fontStyle: 'italic' },
+  footerInner: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  addBtn: {
+    flex: 0.85,
+  },
+  continueBtn: {
+    flex: 1.35,
+  },
 
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.96)',
+    backgroundColor: 'rgba(0, 0, 0, 0.92)',
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 20,
+  },
+  modalKeyboardWrap: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalContent: {
-    width: '88%',
-    backgroundColor: '#0d0d0d',
-    padding: 24,
-    borderRadius: 22,
-    borderColor: '#FFD700',
-    borderWidth: 1.5,
+    width: '100%',
+    maxWidth: 430,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    overflow: 'hidden',
+    ...SHAPES.cardLg,
+  },
+  modalBody: {
+    padding: 22,
+    backgroundColor: COLORS.surface,
+  },
+  modalEyebrow: {
+    fontFamily: FONTS.pixel,
+    fontSize: 10,
+    color: COLORS.yellow,
+    letterSpacing: 1.4,
+    marginBottom: 4,
   },
   modalTitle: {
-    fontSize: 14,
+    fontFamily: FONTS.display,
+    fontSize: 22,
     fontWeight: '900',
-    marginBottom: 20,
-    textAlign: 'center',
-    color: '#FFD700',
-    letterSpacing: 4,
+    color: COLORS.white,
+    letterSpacing: -0.3,
+    marginBottom: 18,
+  },
+  inputLabel: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    fontWeight: '700',
+    color: COLORS.textSecondary,
+    letterSpacing: 1.4,
+    marginBottom: 6,
   },
   input: {
+    fontFamily: FONTS.display,
     borderWidth: 1.5,
-    borderColor: '#FFD700',
-    borderRadius: 12,
-    fontSize: 18,
-    marginBottom: 20,
-    padding: 14,
-    color: '#FFF',
-    backgroundColor: '#080808',
+    borderColor: COLORS.borderStrong,
+    fontSize: 17,
+    fontWeight: '700',
+    marginBottom: 18,
+    padding: 13,
+    color: COLORS.white,
+    backgroundColor: COLORS.bgDeep,
+    ...SHAPES.tile,
   },
 
-  photoSection: { flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 24 },
-  photoPreview: {
-    width: 80, height: 80, borderRadius: 40,
-    backgroundColor: '#111',
-    justifyContent: 'center', alignItems: 'center',
-    borderWidth: 1.5, borderColor: '#FFD700',
-    overflow: 'hidden',
+  photoSection: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginBottom: 22,
   },
-  photoPlaceholderText: { fontSize: 28 },
-  photoButtons: { flex: 1, gap: 8 },
+  photoPreview: {
+    width: 76,
+    height: 76,
+    backgroundColor: COLORS.bgDeep,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: COLORS.yellow,
+    overflow: 'hidden',
+    ...SHAPES.tile,
+  },
+  photoPlaceholderText: {
+    fontFamily: FONTS.display,
+    fontSize: 28,
+    fontWeight: '900',
+    color: COLORS.yellow,
+  },
+  photoButtons: {
+    flex: 1,
+    gap: 8,
+  },
   photoBtn: {
     borderWidth: 1,
-    borderColor: '#FFD700',
-    borderRadius: 8,
-    paddingVertical: 7,
-    paddingHorizontal: 10,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.bgDeep,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
     alignItems: 'center',
+    ...SHAPES.badge,
   },
-  photoBtnText: { color: '#FFD700', fontSize: 12, fontWeight: 'bold' },
+  photoBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+  },
 
-  modalButtons: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  cancelButton: { padding: 12 },
-  cancelButtonText: { color: '#555', fontSize: 14 },
-  validateButton: {
-    backgroundColor: '#FFD700',
-    paddingVertical: 13,
-    paddingHorizontal: 24,
-    borderRadius: 12,
+  modalButtons: {
+    flexDirection: 'row',
+    gap: 10,
   },
-  validateButtonText: { color: '#000', fontWeight: '900', fontSize: 15 },
+  confirmBox: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: COLORS.surface,
+    padding: 22,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    ...SHAPES.card,
+  },
+  confirmDesc: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 14,
+    lineHeight: 20,
+    marginBottom: 22,
+  },
 });

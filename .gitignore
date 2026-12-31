@@ -5,9 +5,11 @@ node_modules/
 
 # Expo
 .expo/
+_expo/
 dist/
 web-build/
 expo-env.d.ts
+assets/node_modules/
 
 # Native
 .kotlin/

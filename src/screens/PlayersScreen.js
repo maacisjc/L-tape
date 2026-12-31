@@ -1,5 +1,5 @@
 // src/screens/PlayersScreen.js
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -14,6 +14,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  ActivityIndicator,
   useWindowDimensions,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
@@ -27,6 +28,13 @@ import {
   generateSecureId,
 } from '../utils/security';
 import { pickWebPortraitFile, sanitizePickedImageUri } from '../utils/imageSecurity';
+import { normalizeProfileName } from '../utils/scoreboardLogic';
+import { isSupabaseConfigured } from '../utils/supabaseClient';
+import {
+  fetchProfiles,
+  createProfile,
+  updateProfile,
+} from '../utils/supabaseService';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
 import {
@@ -42,19 +50,39 @@ export default function PlayersScreen({ navigation }) {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const useNativeDriver = Platform.OS !== 'web';
+  const cloudEnabled = isSupabaseConfigured();
 
   const [players, setPlayers] = useState([]);
   const [hydrated, setHydrated] = useState(false);
 
+  // Profils enregistrés sur Supabase
+  const [savedProfiles, setSavedProfiles] = useState([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [profileSearch, setProfileSearch] = useState('');
+
+  // Modal ajout / édition / sélection profil existant
   const [modalVisible, setModalVisible] = useState(false);
+  const [modalMode, setModalMode] = useState('new'); // 'new' | 'existing'
   const [editingPlayerId, setEditingPlayerId] = useState(null);
+  const [editingProfileId, setEditingProfileId] = useState(null);
   const [newPlayerName, setNewPlayerName] = useState('');
   const [newPlayerPhoto, setNewPlayerPhoto] = useState(null);
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [modalNotice, setModalNotice] = useState(null);
+
   const [feedbackMsg, setFeedbackMsg] = useState(null);
   const [confirmClearVisible, setConfirmClearVisible] = useState(false);
 
   const shakeAnim = useRef(new Animated.Value(0)).current;
   const feedbackTimerRef = useRef(null);
+
+  const refreshProfiles = useCallback(async () => {
+    if (!cloudEnabled) return;
+    setProfilesLoading(true);
+    const { profiles } = await fetchProfiles();
+    setSavedProfiles(profiles || []);
+    setProfilesLoading(false);
+  }, [cloudEnabled]);
 
   useEffect(() => {
     let mounted = true;
@@ -71,6 +99,33 @@ export default function PlayersScreen({ navigation }) {
   }, []);
 
   useEffect(() => {
+    if (isFocused && cloudEnabled) {
+      refreshProfiles();
+    }
+  }, [isFocused, cloudEnabled, refreshProfiles]);
+
+  // Synchroniser localement les noms/photos des joueurs déjà liés à un profil Supabase
+  useEffect(() => {
+    if (!hydrated || savedProfiles.length === 0) return;
+    const byId = new Map(savedProfiles.map((p) => [p.id, p]));
+    setPlayers((curr) => {
+      let changed = false;
+      const next = curr.map((player) => {
+        if (!player.profileId) return player;
+        const remote = byId.get(player.profileId);
+        if (!remote) return player;
+        const remotePhoto = remote.avatar_url || null;
+        if (player.name !== remote.name || (player.photo || null) !== remotePhoto) {
+          changed = true;
+          return { ...player, name: remote.name, photo: remotePhoto };
+        }
+        return player;
+      });
+      return changed ? next : curr;
+    });
+  }, [savedProfiles, hydrated]);
+
+  useEffect(() => {
     if (hydrated) {
       savePlayers(players);
     }
@@ -81,7 +136,7 @@ export default function PlayersScreen({ navigation }) {
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
     feedbackTimerRef.current = setTimeout(() => {
       setFeedbackMsg(null);
-    }, 3400);
+    }, 3600);
   }, []);
 
   const shake = () => {
@@ -153,42 +208,174 @@ export default function PlayersScreen({ navigation }) {
     }
   };
 
-  const openAddModal = useCallback(() => {
-    if (players.length >= MAX_PLAYERS) {
-      showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
-      return;
-    }
-    setEditingPlayerId(null);
-    setNewPlayerName('');
-    setNewPlayerPhoto(null);
-    setModalVisible(true);
-  }, [players.length, showNotice]);
+  const openAddModal = useCallback(
+    (initialMode = 'new') => {
+      if (initialMode === 'new' && players.length >= MAX_PLAYERS) {
+        showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
+        return;
+      }
+      setEditingPlayerId(null);
+      setEditingProfileId(null);
+      setNewPlayerName('');
+      setNewPlayerPhoto(null);
+      setProfileSearch('');
+      setModalNotice(null);
+      setModalMode(initialMode === 'existing' && cloudEnabled ? 'existing' : 'new');
+      setModalVisible(true);
+      if (cloudEnabled) {
+        refreshProfiles();
+      }
+    },
+    [players.length, showNotice, cloudEnabled, refreshProfiles]
+  );
 
   const openEditModal = (player) => {
     setEditingPlayerId(player.id);
+    setEditingProfileId(player.profileId || null);
     setNewPlayerName(player.name);
     setNewPlayerPhoto(player.photo || null);
+    setModalNotice(null);
+    setModalMode('new');
     setModalVisible(true);
   };
 
   const closeModal = useCallback(() => {
+    if (isSavingProfile) return;
     setModalVisible(false);
     setEditingPlayerId(null);
+    setEditingProfileId(null);
     setNewPlayerName('');
     setNewPlayerPhoto(null);
-  }, []);
+    setProfileSearch('');
+    setModalNotice(null);
+  }, [isSavingProfile]);
 
-  const handleSavePlayer = () => {
+  const isProfileInStartlist = useCallback(
+    (profile) =>
+      players.some(
+        (p) =>
+          (p.profileId && p.profileId === profile.id) ||
+          normalizeProfileName(p.name) === normalizeProfileName(profile.name)
+      ),
+    [players]
+  );
+
+  const toggleProfileInStartlist = useCallback(
+    (profile) => {
+      const existing = players.find(
+        (p) =>
+          (p.profileId && p.profileId === profile.id) ||
+          normalizeProfileName(p.name) === normalizeProfileName(profile.name)
+      );
+
+      if (existing) {
+        setPlayers((curr) => curr.filter((p) => p.id !== existing.id));
+        setModalNotice(null);
+        return;
+      }
+
+      if (players.length >= MAX_PLAYERS) {
+        setModalNotice(`Limite atteinte : maximum ${MAX_PLAYERS} coureurs.`);
+        return;
+      }
+
+      const added = {
+        id: generateSecureId('p'),
+        profileId: profile.id,
+        name: profile.name,
+        photo: profile.avatar_url || null,
+      };
+      setPlayers((curr) => [...curr, added]);
+      setModalNotice(null);
+    },
+    [players]
+  );
+
+  const handleUseExistingProfileFromNewTab = (profile) => {
+    if (!isProfileInStartlist(profile)) {
+      if (players.length >= MAX_PLAYERS) {
+        showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
+        closeModal();
+        return;
+      }
+      setPlayers((curr) => [
+        ...curr,
+        {
+          id: generateSecureId('p'),
+          profileId: profile.id,
+          name: profile.name,
+          photo: profile.avatar_url || null,
+        },
+      ]);
+      showNotice(`Profil de ${profile.name} repris avec succès !`);
+    } else {
+      showNotice(`${profile.name} est déjà sur la grille de départ.`);
+    }
+    closeModal();
+  };
+
+  const handleSavePlayer = async () => {
+    if (isSavingProfile) return;
     const cleaned = sanitizePlayerName(newPlayerName);
     if (!cleaned) {
       shake();
       return;
     }
 
+    setModalNotice(null);
+
     if (editingPlayerId) {
+      let syncedName = cleaned;
+      let syncedPhoto = newPlayerPhoto;
+      let syncedProfileId = editingProfileId;
+
+      if (cloudEnabled) {
+        setIsSavingProfile(true);
+        if (editingProfileId) {
+          const res = await updateProfile({
+            profileId: editingProfileId,
+            name: cleaned,
+            photoUri: newPlayerPhoto,
+          });
+          setIsSavingProfile(false);
+          if (res.conflict) {
+            setModalNotice(res.error || 'Un autre profil utilise déjà ce pseudo.');
+            shake();
+            return;
+          }
+          if (res.profile) {
+            syncedName = res.profile.name;
+            syncedPhoto = res.profile.avatar_url || null;
+            syncedProfileId = res.profile.id;
+            setSavedProfiles((curr) =>
+              curr.map((p) => (p.id === res.profile.id ? res.profile : p))
+            );
+          }
+        } else {
+          // Joueur local pas encore lié : on tente de le créer dans Supabase
+          const res = await createProfile({ name: cleaned, photoUri: newPlayerPhoto });
+          setIsSavingProfile(false);
+          if (res.profile) {
+            syncedName = res.profile.name;
+            syncedPhoto = res.profile.avatar_url || null;
+            syncedProfileId = res.profile.id;
+            setSavedProfiles((curr) => [res.profile, ...curr]);
+          } else if (res.conflict && res.existingProfile) {
+            syncedProfileId = res.existingProfile.id;
+          }
+        }
+      }
+
       setPlayers((curr) =>
         curr.map((p) =>
-          p.id === editingPlayerId ? { ...p, name: cleaned, photo: newPlayerPhoto } : p
+          p.id === editingPlayerId
+            ? {
+                ...p,
+                name: syncedName,
+                photo: syncedPhoto,
+                ...(syncedProfileId ? { profileId: syncedProfileId } : {}),
+              }
+            : p
         )
       );
       closeModal();
@@ -201,10 +388,41 @@ export default function PlayersScreen({ navigation }) {
       return;
     }
 
+    let profileId = null;
+    let finalName = cleaned;
+    let finalPhoto = newPlayerPhoto;
+
+    if (cloudEnabled) {
+      setIsSavingProfile(true);
+      const res = await createProfile({ name: cleaned, photoUri: newPlayerPhoto });
+      setIsSavingProfile(false);
+
+      if (res.conflict && res.existingProfile) {
+        setModalNotice(
+          `« ${res.existingProfile.name} » est déjà inscrit ! Reprends son profil ci-dessous ou choisis un autre pseudo.`
+        );
+        if (!savedProfiles.some((p) => p.id === res.existingProfile.id)) {
+          setSavedProfiles((curr) => [res.existingProfile, ...curr]);
+        }
+        shake();
+        return;
+      }
+
+      if (res.profile) {
+        profileId = res.profile.id;
+        finalName = res.profile.name;
+        finalPhoto = res.profile.avatar_url || newPlayerPhoto;
+        setSavedProfiles((curr) => [res.profile, ...curr]);
+      } else if (res.error) {
+        showNotice('Profil ajouté en local (synchronisation indisponible).');
+      }
+    }
+
     const newPlayer = {
       id: generateSecureId('p'),
-      name: cleaned,
-      photo: newPlayerPhoto,
+      ...(profileId ? { profileId } : {}),
+      name: finalName,
+      photo: finalPhoto,
     };
     setPlayers((curr) => [...curr, newPlayer]);
     closeModal();
@@ -237,7 +455,7 @@ export default function PlayersScreen({ navigation }) {
       if (modalVisible || confirmClearVisible) return;
       if (e.key === '+' || e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        openAddModal();
+        openAddModal('new');
       } else if (e.key === 'Enter' && players.length >= 2) {
         e.preventDefault();
         handleContinue();
@@ -245,6 +463,22 @@ export default function PlayersScreen({ navigation }) {
     },
     isFocused
   );
+
+  // Détection en direct d'un profil existant portant le même nom dans l'onglet Nouveau
+  const matchedExistingProfile = useMemo(() => {
+    if (editingPlayerId || !cloudEnabled) return null;
+    const norm = normalizeProfileName(newPlayerName);
+    if (!norm) return null;
+    return (
+      savedProfiles.find((p) => normalizeProfileName(p.name) === norm) || null
+    );
+  }, [newPlayerName, savedProfiles, editingPlayerId, cloudEnabled]);
+
+  const filteredSavedProfiles = useMemo(() => {
+    const query = normalizeProfileName(profileSearch);
+    if (!query) return savedProfiles;
+    return savedProfiles.filter((p) => normalizeProfileName(p.name).includes(query));
+  }, [savedProfiles, profileSearch]);
 
   const canAdd = players.length < MAX_PLAYERS;
   const fillRatio = players.length / MAX_PLAYERS;
@@ -267,7 +501,7 @@ export default function PlayersScreen({ navigation }) {
         subtitle={
           players.length > 0
             ? 'Sélectionne un dossard pour modifier son nom ou sa photo'
-            : 'Ajoute entre 2 et 14 coureurs sur la grille de départ'
+            : 'Inscris un nouveau coureur ou reprends un profil déjà enregistré'
         }
         accentColor={COLORS.yellow}
         onBack={() => navigation.goBack()}
@@ -307,6 +541,31 @@ export default function PlayersScreen({ navigation }) {
         </View>
       )}
 
+      {/* BANDEAU ACCÈS RAPIDE PROFILS EXISTANTS (si des profils sont enregistrés dans Supabase) */}
+      {cloudEnabled && savedProfiles.length > 0 && players.length > 0 && (
+        <View style={styles.quickProfilesWrap}>
+          <TouchableOpacity
+            style={styles.quickProfilesBanner}
+            onPress={() => openAddModal('existing')}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+          >
+            <View style={styles.quickProfilesLeft}>
+              <SectorBadge type="sprint" size={22} bgColor={COLORS.cyan} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.quickProfilesEyebrow}>DÉJÀ INSCRIT DANS L'ÉTAPE ?</Text>
+                <Text style={styles.quickProfilesSub}>
+                  {savedProfiles.length} profil{savedProfiles.length > 1 ? 's' : ''} enregistré
+                  {savedProfiles.length > 1 ? 's' : ''} avec photo prêt
+                  {savedProfiles.length > 1 ? 's' : ''} à reprendre
+                </Text>
+              </View>
+            </View>
+            <Text style={styles.quickProfilesCta}>CHOISIR →</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       {/* LISTE DES COUREURS (2 colonnes sur Tablette/Desktop, 1 colonne sur Mobile) */}
       <View style={styles.listContainer}>
         {players.length === 0 ? (
@@ -316,13 +575,22 @@ export default function PlayersScreen({ navigation }) {
               <Text style={styles.emptyEyebrow}>GRILLE VIDE</Text>
               <Text style={styles.emptyText}>Aucun coureur inscrit au départ</Text>
               <Text style={styles.emptyHint}>
-                Ajoute au moins 2 participants pour composer le peloton.
+                Ajoute au moins 2 participants ou reprends un profil déjà inscrit avec sa photo.
               </Text>
+              {cloudEnabled && savedProfiles.length > 0 && (
+                <FlandersButton
+                  label={`REPRENDRE UN PROFIL (${savedProfiles.length})`}
+                  onPress={() => openAddModal('existing')}
+                  bgColor={COLORS.cyan}
+                  style={{ marginTop: 18, width: '100%' }}
+                />
+              )}
               <FlandersButton
-                label="+  AJOUTER UN COUREUR"
-                onPress={openAddModal}
+                label="+  NOUVEAU COUREUR"
+                onPress={() => openAddModal('new')}
                 bgColor={COLORS.yellow}
-                style={{ marginTop: 18, width: '100%' }}
+                variant={cloudEnabled && savedProfiles.length > 0 ? 'outline' : 'solid'}
+                style={{ marginTop: 10, width: '100%' }}
               />
             </View>
           </View>
@@ -366,7 +634,10 @@ export default function PlayersScreen({ navigation }) {
                       <Text style={styles.playerName} numberOfLines={1}>
                         {item.name}
                       </Text>
-                      <Text style={styles.playerSub}>DOSSARD #{dossard} • ÉDITER</Text>
+                      <Text style={styles.playerSub}>
+                        DOSSARD #{dossard}
+                        {item.profileId ? ' • PROFIL SYNC' : ' • ÉDITER'}
+                      </Text>
                     </View>
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -387,16 +658,27 @@ export default function PlayersScreen({ navigation }) {
       {/* FOOTER UNIFIÉ */}
       <View style={[styles.footerOuter, { paddingBottom: Math.max(insets.bottom + 12, 16) }]}>
         <View style={styles.footerInner}>
+          {cloudEnabled && savedProfiles.length > 0 && (
+            <FlandersButton
+              label={`PROFILS (${savedProfiles.length})`}
+              onPress={() => openAddModal('existing')}
+              variant="outline"
+              bgColor={COLORS.cyan}
+              style={styles.profilesBtn}
+              textStyle={{ fontSize: 12, letterSpacing: 1 }}
+            />
+          )}
           <FlandersButton
-            label="+  COUREUR"
-            onPress={openAddModal}
+            label="+  NOUVEAU"
+            onPress={() => openAddModal('new')}
             disabled={!canAdd}
             variant="outline"
             bgColor={COLORS.yellow}
             style={styles.addBtn}
+            textStyle={{ fontSize: 12, letterSpacing: 1 }}
           />
           <FlandersButton
-            label="CHOISIR L'ÉTAPE  →"
+            label="ÉTAPE  →"
             onPress={handleContinue}
             disabled={players.length < 2}
             bgColor={COLORS.yellow}
@@ -405,7 +687,7 @@ export default function PlayersScreen({ navigation }) {
         </View>
       </View>
 
-      {/* MODAL AJOUT / ÉDITION */}
+      {/* MODAL AJOUT / ÉDITION / PROFILS EXISTANTS */}
       <Modal animationType="fade" transparent={true} visible={modalVisible} onRequestClose={closeModal}>
         <View style={styles.modalOverlay}>
           <KeyboardAvoidingView
@@ -418,86 +700,318 @@ export default function PlayersScreen({ navigation }) {
               showsVerticalScrollIndicator={false}
             >
               <Animated.View style={[styles.modalContent, { transform: [{ translateX: shakeAnim }] }]}>
-                <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
+                <CobbleRibbon
+                  color={modalMode === 'existing' ? COLORS.cyan : COLORS.yellow}
+                  bgColor={COLORS.bgDeep}
+                  rows={1}
+                  cellSize={12}
+                  width={460}
+                />
                 <View style={styles.modalBody}>
-                  <Text style={styles.modalEyebrow}>
-                    {editingPlayerId ? 'ÉDITION DOSSARD' : 'NOUVEL ENGAGÉ'}
-                  </Text>
-                  <Text style={styles.modalTitle}>
-                    {editingPlayerId ? 'MODIFIER LE COUREUR' : 'AJOUTER UN COUREUR'}
-                  </Text>
-
-                  <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="Ex: Michi_666"
-                    placeholderTextColor={COLORS.textMuted}
-                    value={newPlayerName}
-                    onChangeText={setNewPlayerName}
-                    maxLength={MAX_NAME_LENGTH}
-                    autoFocus={true}
-                    onSubmitEditing={handleSavePlayer}
-                    returnKeyType="done"
-                  />
-
-                  {/* PHOTO */}
-                  <Text style={styles.inputLabel}>PORTRAIT (OPTIONNEL • STOCKÉ EN LOCAL)</Text>
-                  <View style={styles.photoSection}>
-                    <View style={styles.photoPreview}>
-                      {newPlayerPhoto ? (
-                        <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
-                      ) : (
-                        <Text style={styles.photoPlaceholderText}>
-                          {newPlayerName.trim() ? newPlayerName.trim().charAt(0).toUpperCase() : '?'}
-                        </Text>
-                      )}
-                    </View>
-                    <View style={styles.photoButtons}>
-                      {(Platform.OS !== 'web' || isTouchWeb) && (
-                        <TouchableOpacity
-                          style={styles.photoBtn}
-                          onPress={pickPhoto}
-                          accessibilityRole="button"
-                        >
-                          <Text style={styles.photoBtnText}>CAMÉRA</Text>
-                        </TouchableOpacity>
-                      )}
+                  {/* SÉLECTEUR DE MODE (uniquement hors édition) */}
+                  {!editingPlayerId && cloudEnabled && (
+                    <View style={styles.modeTabs}>
                       <TouchableOpacity
-                        style={styles.photoBtn}
-                        onPress={pickFromGallery}
-                        accessibilityRole="button"
+                        style={[
+                          styles.modeTab,
+                          modalMode === 'existing' && styles.modeTabActiveCyan,
+                        ]}
+                        onPress={() => {
+                          setModalMode('existing');
+                          setModalNotice(null);
+                        }}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected: modalMode === 'existing' }}
                       >
-                        <Text style={styles.photoBtnText}>
-                          {Platform.OS === 'web' && !isTouchWeb ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
+                        <Text
+                          style={[
+                            styles.modeTabText,
+                            modalMode === 'existing' && styles.modeTabTextActive,
+                          ]}
+                        >
+                          DÉJÀ INSCRIT ({savedProfiles.length})
                         </Text>
                       </TouchableOpacity>
-                      {newPlayerPhoto && (
-                        <TouchableOpacity
-                          style={[styles.photoBtn, { borderColor: COLORS.red }]}
-                          onPress={() => setNewPlayerPhoto(null)}
-                          accessibilityRole="button"
+                      <TouchableOpacity
+                        style={[
+                          styles.modeTab,
+                          modalMode === 'new' && styles.modeTabActiveYellow,
+                        ]}
+                        onPress={() => {
+                          setModalMode('new');
+                          setModalNotice(null);
+                        }}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected: modalMode === 'new' }}
+                      >
+                        <Text
+                          style={[
+                            styles.modeTabText,
+                            modalMode === 'new' && styles.modeTabTextActive,
+                          ]}
                         >
-                          <Text style={[styles.photoBtnText, { color: COLORS.red }]}>✕ SUPPRIMER</Text>
-                        </TouchableOpacity>
-                      )}
+                          + NOUVEAU PROFIL
+                        </Text>
+                      </TouchableOpacity>
                     </View>
-                  </View>
+                  )}
 
-                  {/* BOUTONS */}
-                  <View style={styles.modalButtons}>
-                    <FlandersButton
-                      label="ANNULER"
-                      onPress={closeModal}
-                      variant="ghost"
-                      style={{ flex: 1 }}
-                    />
-                    <FlandersButton
-                      label={editingPlayerId ? 'ENREGISTRER' : 'AJOUTER  →'}
-                      onPress={handleSavePlayer}
-                      bgColor={COLORS.yellow}
-                      style={{ flex: 1.3 }}
-                    />
-                  </View>
+                  {modalMode === 'existing' && !editingPlayerId ? (
+                    /* --- ONGLET PROFILS EXISTANTS --- */
+                    <View>
+                      <Text style={[styles.modalEyebrow, { color: COLORS.cyan }]}>
+                        BASE DES COUREURS
+                      </Text>
+                      <Text style={styles.modalTitle}>REPRENDRE UN PROFIL</Text>
+
+                      <TextInput
+                        style={[styles.input, { marginBottom: 12 }]}
+                        placeholder="Rechercher un coureur..."
+                        placeholderTextColor={COLORS.textMuted}
+                        value={profileSearch}
+                        onChangeText={setProfileSearch}
+                        autoCapitalize="none"
+                      />
+
+                      {modalNotice && (
+                        <View style={styles.modalNoticeBox}>
+                          <Text style={styles.modalNoticeText}>{modalNotice}</Text>
+                        </View>
+                      )}
+
+                      {profilesLoading && savedProfiles.length === 0 ? (
+                        <View style={styles.loadingBox}>
+                          <ActivityIndicator color={COLORS.cyan} />
+                          <Text style={styles.loadingText}>Chargement des profils...</Text>
+                        </View>
+                      ) : filteredSavedProfiles.length === 0 ? (
+                        <View style={styles.emptyProfilesBox}>
+                          <Text style={styles.emptyProfilesText}>
+                            {savedProfiles.length === 0
+                              ? 'Aucun coureur enregistré pour le moment.'
+                              : 'Aucun profil ne correspond à cette recherche.'}
+                          </Text>
+                          <FlandersButton
+                            label="+ CRÉER UN NOUVEAU PROFIL"
+                            onPress={() => {
+                              setNewPlayerName(profileSearch.trim());
+                              setModalMode('new');
+                            }}
+                            bgColor={COLORS.yellow}
+                            style={{ marginTop: 12, width: '100%' }}
+                          />
+                        </View>
+                      ) : (
+                        <ScrollView
+                          style={styles.profilesListScroll}
+                          contentContainerStyle={{ gap: 8, paddingBottom: 4 }}
+                          nestedScrollEnabled={true}
+                          showsVerticalScrollIndicator={true}
+                        >
+                          {filteredSavedProfiles.map((profile) => {
+                            const selected = isProfileInStartlist(profile);
+                            return (
+                              <TouchableOpacity
+                                key={profile.id}
+                                style={[
+                                  styles.profileRow,
+                                  selected && styles.profileRowSelected,
+                                ]}
+                                onPress={() => toggleProfileInStartlist(profile)}
+                                activeOpacity={0.8}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected }}
+                              >
+                                {profile.avatar_url ? (
+                                  <Image
+                                    source={{ uri: profile.avatar_url }}
+                                    style={styles.profileRowAvatar}
+                                  />
+                                ) : (
+                                  <View style={styles.profileRowAvatarPlaceholder}>
+                                    <Text style={styles.profileRowInitial}>
+                                      {profile.name.charAt(0).toUpperCase()}
+                                    </Text>
+                                  </View>
+                                )}
+                                <View style={{ flex: 1 }}>
+                                  <Text style={styles.profileRowName} numberOfLines={1}>
+                                    {profile.name}
+                                  </Text>
+                                  <Text style={styles.profileRowMeta}>
+                                    {profile.avatar_url ? 'AVEC PHOTO' : 'SANS PHOTO'}
+                                  </Text>
+                                </View>
+                                <View
+                                  style={[
+                                    styles.profilePickPill,
+                                    selected
+                                      ? styles.profilePickPillSelected
+                                      : styles.profilePickPillIdle,
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.profilePickPillText,
+                                      selected && { color: COLORS.ink },
+                                    ]}
+                                  >
+                                    {selected ? '✓ ENGAGÉ' : '+ AJOUTER'}
+                                  </Text>
+                                </View>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </ScrollView>
+                      )}
+
+                      <View style={[styles.modalButtons, { marginTop: 16 }]}>
+                        <FlandersButton
+                          label={`TERMINÉ (${players.length}/${MAX_PLAYERS})`}
+                          onPress={closeModal}
+                          bgColor={COLORS.cyan}
+                          style={{ flex: 1 }}
+                        />
+                      </View>
+                    </View>
+                  ) : (
+                    /* --- ONGLET NOUVEAU PROFIL / ÉDITION --- */
+                    <View>
+                      <Text style={styles.modalEyebrow}>
+                        {editingPlayerId ? 'ÉDITION DOSSARD' : 'NOUVEL ENGAGÉ'}
+                      </Text>
+                      <Text style={styles.modalTitle}>
+                        {editingPlayerId ? 'MODIFIER LE COUREUR' : 'AJOUTER UN COUREUR'}
+                      </Text>
+
+                      <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
+                      <TextInput
+                        style={styles.input}
+                        placeholder="Ex: Michi_666"
+                        placeholderTextColor={COLORS.textMuted}
+                        value={newPlayerName}
+                        onChangeText={(txt) => {
+                          setNewPlayerName(txt);
+                          setModalNotice(null);
+                        }}
+                        maxLength={MAX_NAME_LENGTH}
+                        autoFocus={modalMode === 'new'}
+                        onSubmitEditing={handleSavePlayer}
+                        returnKeyType="done"
+                      />
+
+                      {/* DÉTECTION AUTOMATIQUE D'UN PROFIL EXISTANT */}
+                      {matchedExistingProfile && (
+                        <View style={styles.matchCard}>
+                          <View style={styles.matchHeader}>
+                            {matchedExistingProfile.avatar_url ? (
+                              <Image
+                                source={{ uri: matchedExistingProfile.avatar_url }}
+                                style={styles.matchAvatar}
+                              />
+                            ) : (
+                              <View style={styles.matchAvatarPlaceholder}>
+                                <Text style={styles.matchInitial}>
+                                  {matchedExistingProfile.name.charAt(0).toUpperCase()}
+                                </Text>
+                              </View>
+                            )}
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.matchEyebrow}>PROFIL DÉJÀ INSCRIT</Text>
+                              <Text style={styles.matchName} numberOfLines={1}>
+                                {matchedExistingProfile.name}
+                              </Text>
+                            </View>
+                          </View>
+                          <FlandersButton
+                            label="REPRENDRE CE PROFIL  →"
+                            onPress={() => handleUseExistingProfileFromNewTab(matchedExistingProfile)}
+                            bgColor={COLORS.cyan}
+                            style={{ paddingVertical: 10 }}
+                            textStyle={{ fontSize: 12 }}
+                          />
+                        </View>
+                      )}
+
+                      {modalNotice && (
+                        <View style={styles.modalNoticeBox}>
+                          <Text style={styles.modalNoticeText}>{modalNotice}</Text>
+                        </View>
+                      )}
+
+                      {/* PHOTO */}
+                      <Text style={styles.inputLabel}>
+                        PORTRAIT ({cloudEnabled ? 'OPTIONNEL • SAUVEGARDÉ POUR LES PROCHAINES ÉTAPES' : 'OPTIONNEL • STOCKÉ EN LOCAL'})
+                      </Text>
+                      <View style={styles.photoSection}>
+                        <View style={styles.photoPreview}>
+                          {newPlayerPhoto ? (
+                            <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
+                          ) : (
+                            <Text style={styles.photoPlaceholderText}>
+                              {newPlayerName.trim() ? newPlayerName.trim().charAt(0).toUpperCase() : '?'}
+                            </Text>
+                          )}
+                        </View>
+                        <View style={styles.photoButtons}>
+                          {(Platform.OS !== 'web' || isTouchWeb) && (
+                            <TouchableOpacity
+                              style={styles.photoBtn}
+                              onPress={pickPhoto}
+                              disabled={isSavingProfile}
+                              accessibilityRole="button"
+                            >
+                              <Text style={styles.photoBtnText}>CAMÉRA</Text>
+                            </TouchableOpacity>
+                          )}
+                          <TouchableOpacity
+                            style={styles.photoBtn}
+                            onPress={pickFromGallery}
+                            disabled={isSavingProfile}
+                            accessibilityRole="button"
+                          >
+                            <Text style={styles.photoBtnText}>
+                              {Platform.OS === 'web' && !isTouchWeb ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
+                            </Text>
+                          </TouchableOpacity>
+                          {newPlayerPhoto && (
+                            <TouchableOpacity
+                              style={[styles.photoBtn, { borderColor: COLORS.red }]}
+                              onPress={() => setNewPlayerPhoto(null)}
+                              disabled={isSavingProfile}
+                              accessibilityRole="button"
+                            >
+                              <Text style={[styles.photoBtnText, { color: COLORS.red }]}>✕ SUPPRIMER</Text>
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      </View>
+
+                      {/* BOUTONS */}
+                      <View style={styles.modalButtons}>
+                        <FlandersButton
+                          label="ANNULER"
+                          onPress={closeModal}
+                          disabled={isSavingProfile}
+                          variant="ghost"
+                          style={{ flex: 1 }}
+                        />
+                        <FlandersButton
+                          label={
+                            isSavingProfile
+                              ? 'SAUVEGARDE...'
+                              : editingPlayerId
+                                ? 'ENREGISTRER'
+                                : 'AJOUTER  →'
+                          }
+                          onPress={handleSavePlayer}
+                          disabled={isSavingProfile}
+                          bgColor={COLORS.yellow}
+                          style={{ flex: 1.3 }}
+                        />
+                      </View>
+                    </View>
+                  )}
                 </View>
               </Animated.View>
             </ScrollView>
@@ -517,7 +1031,7 @@ export default function PlayersScreen({ navigation }) {
             <Text style={[styles.modalEyebrow, { color: COLORS.red }]}>ACTION IRRÉVERSIBLE</Text>
             <Text style={styles.modalTitle}>EFFACER LA STARTLIST ?</Text>
             <Text style={styles.confirmDesc}>
-              Les {players.length} coureurs engagés seront retirés de la grille de départ.
+              Les {players.length} coureurs engagés seront retirés de la grille de départ (leurs profils enregistrés restent conservés).
             </Text>
             <View style={styles.modalButtons}>
               <FlandersButton
@@ -612,6 +1126,51 @@ const styles = StyleSheet.create({
     flex: 1,
   },
 
+  quickProfilesWrap: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 12,
+  },
+  quickProfilesBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.cyan,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    ...SHAPES.tile,
+  },
+  quickProfilesLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  quickProfilesEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.cyan,
+    fontSize: 9,
+    letterSpacing: 1,
+  },
+  quickProfilesSub: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  quickProfilesCta: {
+    fontFamily: FONTS.mono,
+    color: COLORS.cyan,
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1,
+  },
+
   listContainer: {
     flex: 1,
     width: '100%',
@@ -633,7 +1192,7 @@ const styles = StyleSheet.create({
   },
   emptyCard: {
     width: '100%',
-    maxWidth: 380,
+    maxWidth: 400,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.border,
@@ -749,13 +1308,19 @@ const styles = StyleSheet.create({
     maxWidth: LAYOUT.maxContentWidth,
     alignSelf: 'center',
     flexDirection: 'row',
-    gap: 10,
+    gap: 8,
+  },
+  profilesBtn: {
+    flex: 0.9,
+    paddingHorizontal: 10,
   },
   addBtn: {
-    flex: 0.85,
+    flex: 0.9,
+    paddingHorizontal: 10,
   },
   continueBtn: {
-    flex: 1.35,
+    flex: 1.2,
+    paddingHorizontal: 12,
   },
 
   modalOverlay: {
@@ -776,7 +1341,7 @@ const styles = StyleSheet.create({
   },
   modalContent: {
     width: '100%',
-    maxWidth: 430,
+    maxWidth: 450,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.borderStrong,
@@ -787,6 +1352,41 @@ const styles = StyleSheet.create({
     padding: 22,
     backgroundColor: COLORS.surface,
   },
+
+  modeTabs: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 18,
+  },
+  modeTab: {
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  modeTabActiveCyan: {
+    backgroundColor: COLORS.cyan,
+    borderColor: COLORS.cyan,
+  },
+  modeTabActiveYellow: {
+    backgroundColor: COLORS.yellow,
+    borderColor: COLORS.yellow,
+  },
+  modeTabText: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    fontWeight: '800',
+    color: COLORS.textSecondary,
+    letterSpacing: 0.9,
+  },
+  modeTabTextActive: {
+    color: COLORS.ink,
+  },
+
   modalEyebrow: {
     fontFamily: FONTS.pixel,
     fontSize: 10,
@@ -800,27 +1400,193 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     color: COLORS.white,
     letterSpacing: -0.3,
-    marginBottom: 18,
+    marginBottom: 16,
   },
   inputLabel: {
     fontFamily: FONTS.mono,
     fontSize: 10,
     fontWeight: '700',
     color: COLORS.textSecondary,
-    letterSpacing: 1.4,
+    letterSpacing: 1.2,
     marginBottom: 6,
   },
   input: {
     fontFamily: FONTS.display,
     borderWidth: 1.5,
     borderColor: COLORS.borderStrong,
-    fontSize: 17,
+    fontSize: 16,
     fontWeight: '700',
-    marginBottom: 18,
+    marginBottom: 16,
     padding: 13,
     color: COLORS.white,
     backgroundColor: COLORS.bgDeep,
     ...SHAPES.tile,
+  },
+
+  matchCard: {
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1.5,
+    borderColor: COLORS.cyan,
+    padding: 12,
+    gap: 10,
+    marginBottom: 16,
+    ...SHAPES.tile,
+  },
+  matchHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  matchAvatar: {
+    width: 40,
+    height: 40,
+    borderWidth: 1,
+    borderColor: COLORS.cyan,
+    ...SHAPES.badge,
+  },
+  matchAvatarPlaceholder: {
+    width: 40,
+    height: 40,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.cyan,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  matchInitial: {
+    fontFamily: FONTS.display,
+    color: COLORS.cyan,
+    fontWeight: '900',
+    fontSize: 16,
+  },
+  matchEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.cyan,
+    fontSize: 9,
+    letterSpacing: 1,
+  },
+  matchName: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 15,
+    fontWeight: '900',
+    textTransform: 'uppercase',
+    marginTop: 2,
+  },
+
+  modalNoticeBox: {
+    backgroundColor: '#271408',
+    borderWidth: 1,
+    borderColor: COLORS.orange,
+    padding: 10,
+    marginBottom: 14,
+    ...SHAPES.badge,
+  },
+  modalNoticeText: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+
+  loadingBox: {
+    paddingVertical: 28,
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 11,
+  },
+  emptyProfilesBox: {
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 18,
+    alignItems: 'center',
+    ...SHAPES.tile,
+  },
+  emptyProfilesText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    textAlign: 'center',
+  },
+  profilesListScroll: {
+    maxHeight: 280,
+  },
+  profileRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 10,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    ...SHAPES.tile,
+  },
+  profileRowSelected: {
+    borderColor: COLORS.cyan,
+    backgroundColor: '#0E1F24',
+  },
+  profileRowAvatar: {
+    width: 38,
+    height: 38,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    ...SHAPES.badge,
+  },
+  profileRowAvatarPlaceholder: {
+    width: 38,
+    height: 38,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  profileRowInitial: {
+    fontFamily: FONTS.display,
+    color: COLORS.cyan,
+    fontWeight: '900',
+    fontSize: 15,
+  },
+  profileRowName: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 15,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+  },
+  profileRowMeta: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 9,
+    letterSpacing: 0.9,
+    marginTop: 2,
+  },
+  profilePickPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    ...SHAPES.badge,
+  },
+  profilePickPillIdle: {
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.surface,
+  },
+  profilePickPillSelected: {
+    backgroundColor: COLORS.cyan,
+  },
+  profilePickPillText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textPrimary,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
   },
 
   photoSection: {

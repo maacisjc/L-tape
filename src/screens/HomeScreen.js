@@ -267,7 +267,7 @@ export default function HomeScreen({ navigation }) {
                 />
               </View>
 
-              {/* CTA Principal JOUER */}
+              {/* CTA Principal JOUER + Tableau des scores */}
               <Animated.View style={{ transform: [{ scale: isPlaying ? 1 : pulseAnim }] }}>
                 <FlandersButton
                   label={isPlaying ? 'DÉPART EN COURS...' : 'LANCER UNE COURSE  →'}
@@ -278,6 +278,16 @@ export default function HomeScreen({ navigation }) {
                   textStyle={styles.playCtaText}
                 />
               </Animated.View>
+
+              <FlandersButton
+                label="TABLEAU DES SCORES"
+                onPress={() => navigation.navigate('Scoreboard')}
+                disabled={isPlaying}
+                variant="outline"
+                bgColor={COLORS.cyan}
+                style={styles.scoreboardCta}
+                textStyle={styles.scoreboardCtaText}
+              />
 
               {/* Palette des 4 étapes */}
               <View style={styles.disciplineStrip}>
@@ -540,6 +550,13 @@ const styles = StyleSheet.create({
   playCtaText: {
     fontSize: 15,
     letterSpacing: 1.8,
+  },
+  scoreboardCta: {
+    paddingVertical: 13,
+  },
+  scoreboardCtaText: {
+    fontSize: 13,
+    letterSpacing: 1.5,
   },
   disciplineStrip: {
     flexDirection: 'row',

@@ -24,6 +24,17 @@ const SAFE_NATIVE_URI_RE = /^(file|content|ph|assets-library):\/\/[^\s\u0000-\u0
 // Safe same-session browser blob URLs (never javascript: or external http(s):)
 const SAFE_BLOB_URI_RE = /^blob:(https?:\/\/[^\s/]+|null)\/[A-Za-z0-9-]+$/i;
 
+// Safe Supabase Storage public avatar URL (strictly scoped to the configured project bucket)
+function isSafeSupabaseAvatarUrl(trimmed) {
+  const configuredBase = (process.env.EXPO_PUBLIC_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const allowedOrigin = configuredBase || 'https://ucqglcxhelctptcbivfg.supabase.co';
+  const expectedPrefix = `${allowedOrigin}/storage/v1/object/public/avatars/`;
+  if (!trimmed.startsWith(expectedPrefix)) return false;
+  if (trimmed.length > 500 || trimmed.includes('..')) return false;
+  const pathPart = trimmed.slice(expectedPrefix.length);
+  return /^[A-Za-z0-9._/-]+(?:\?t=[0-9]+)?$/.test(pathPart);
+}
+
 export function hasOwn(obj, key) {
   return Boolean(obj) && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -128,6 +139,9 @@ export function isSafeImageUri(uri) {
     if (trimmed.includes('..')) return false;
     return true;
   }
+  if (isSafeSupabaseAvatarUrl(trimmed)) {
+    return true;
+  }
   return false;
 }
 
@@ -141,6 +155,13 @@ function clampInt(val, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.floor(num)));
 }
 
+export function sanitizeProfileId(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num;
+}
+
 /**
  * Sanitizes a single player profile for the startlist.
  */
@@ -151,8 +172,9 @@ export function sanitizePlayer(raw, fallbackIndex = 0) {
 
   const id = sanitizeId(raw.id) || generateSecureId(`p${fallbackIndex + 1}`);
   const photo = sanitizePhotoUri(raw.photo);
+  const profileId = sanitizeProfileId(raw.profileId);
 
-  return { id, name, photo };
+  return profileId !== null ? { id, name, photo, profileId } : { id, name, photo };
 }
 
 /**
@@ -207,6 +229,7 @@ export function sanitizeRaceState(rawState, stagesMap) {
 
     cleanPs.push({
       id: base.id,
+      ...(base.profileId ? { profileId: base.profileId } : {}),
       name: base.name,
       photo: base.photo,
       lvl,
@@ -270,8 +293,10 @@ export function sanitizeRaceState(rawState, stagesMap) {
 
   const activatorId = sanitizeId(rawState.sprintActivatorId);
   const sprintActivatorId = activatorId && playerById.has(activatorId) ? activatorId : null;
+  const raceUid = sanitizeId(rawState.raceUid) || generateSecureId('race');
 
   return {
+    raceUid,
     stageKey,
     stageLength,
     globalTimer: clampInt(rawState.globalTimer, 0, MAX_GLOBAL_TIMER_SECONDS, 0),

@@ -201,9 +201,12 @@ export default function GameScreen({ route, navigation }) {
         navigation.navigate('Podium', {
           ranking: stateSnapshot.ranking,
           eliminated: stateSnapshot.ps.filter((p) => p.dnf || p.dope),
+          allPlayers: stateSnapshot.ps,
           isGameOver: over,
+          stageKey,
           stageTitle: currentStage?.title || '',
           globalTimer: stateSnapshot.globalTimer,
+          raceUid: stateSnapshot.raceUid,
         });
       };
       if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
@@ -980,9 +983,12 @@ export default function GameScreen({ route, navigation }) {
                 navigation.navigate('Podium', {
                   ranking: [],
                   eliminated: ps,
+                  allPlayers: ps,
                   isGameOver: true,
+                  stageKey,
                   stageTitle: currentStage.title,
                   globalTimer,
+                  raceUid: raceRef.current.raceUid,
                 });
               }}
             >

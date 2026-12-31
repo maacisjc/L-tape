@@ -9,6 +9,7 @@ import {
 
 const PLAYERS_KEY = '@letapegame:players:v1';
 const ACTIVE_RACE_KEY = '@letapegame:active_race:v1';
+const CACHED_PROFILES_KEY = '@letapegame:cached_profiles:v1';
 
 export async function savePlayers(players) {
   try {
@@ -78,9 +79,30 @@ export async function clearActiveRace() {
   }
 }
 
+export async function saveCachedProfiles(profiles) {
+  try {
+    if (!Array.isArray(profiles)) return;
+    await AsyncStorage.setItem(CACHED_PROFILES_KEY, JSON.stringify(profiles.slice(0, 200)));
+  } catch (err) {
+    console.warn('saveCachedProfiles failed:', err);
+  }
+}
+
+export async function loadCachedProfiles() {
+  try {
+    const raw = await AsyncStorage.getItem(CACHED_PROFILES_KEY);
+    if (!raw) return [];
+    const parsed = safeJsonParse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.warn('loadCachedProfiles failed:', err);
+    return [];
+  }
+}
+
 export async function clearAllLocalData() {
   try {
-    await AsyncStorage.multiRemove([PLAYERS_KEY, ACTIVE_RACE_KEY]);
+    await AsyncStorage.multiRemove([PLAYERS_KEY, ACTIVE_RACE_KEY, CACHED_PROFILES_KEY]);
   } catch (err) {
     console.warn('clearAllLocalData failed:', err);
   }

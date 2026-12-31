@@ -1,5 +1,5 @@
 // src/screens/PodiumScreen.js
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -10,12 +10,15 @@ import {
   Animated,
   Modal,
   Platform,
+  TouchableOpacity,
   useWindowDimensions,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { clearActiveRace } from '../utils/storage';
 import { formatGlobalTime } from '../utils/gameLogic';
+import { isSupabaseConfigured } from '../utils/supabaseClient';
+import { saveCompletedRace } from '../utils/supabaseService';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
 import {
@@ -208,12 +211,47 @@ export default function PodiumScreen({ route, navigation }) {
   const {
     ranking = [],
     eliminated = [],
+    allPlayers = [],
     isGameOver = false,
+    stageKey = '',
     stageTitle = '',
     globalTimer = 0,
+    raceUid = '',
   } = route.params || {};
 
   const [confirmQuitVisible, setConfirmQuitVisible] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'saving' | 'saved' | 'error'
+  const [syncError, setSyncError] = useState(null);
+  const hasAttemptedSaveRef = useRef(false);
+
+  const persistRaceResult = useCallback(async () => {
+    if (!isGameOver || !stageKey || !isSupabaseConfigured()) return;
+    if (ranking.length === 0 && eliminated.length === 0 && allPlayers.length === 0) return;
+    setSyncStatus('saving');
+    setSyncError(null);
+    const res = await saveCompletedRace({
+      raceUid,
+      stageId: stageKey,
+      stageTitle,
+      durationSeconds: globalTimer,
+      ranking,
+      eliminated,
+      allPlayers,
+    });
+    if (res.saved) {
+      setSyncStatus('saved');
+    } else {
+      setSyncStatus('error');
+      setSyncError(res.error || 'Échec de synchronisation.');
+    }
+  }, [isGameOver, stageKey, stageTitle, globalTimer, raceUid, ranking, eliminated, allPlayers]);
+
+  useEffect(() => {
+    if (isGameOver && !hasAttemptedSaveRef.current) {
+      hasAttemptedSaveRef.current = true;
+      persistRaceResult();
+    }
+  }, [isGameOver, persistRaceResult]);
 
   const titleAnim = useRef(new Animated.Value(0)).current;
   const titleScale = useRef(new Animated.Value(0.88)).current;
@@ -304,14 +342,26 @@ export default function PodiumScreen({ route, navigation }) {
               <Text style={styles.podiumTitle}>
                 {isGameOver ? 'RÉSULTATS FINAUX' : 'CLASSEMENT EN COURS'}
               </Text>
-              {(stageTitle || globalTimer > 0) && (
+              {(stageTitle || globalTimer > 0 || syncStatus !== 'idle') && (
                 <View style={styles.metaRow}>
                   {stageTitle ? <MetaPill text={stageTitle} color={COLORS.yellow} /> : null}
                   {globalTimer > 0 ? (
                     <MetaPill text={`⏱ ${formatGlobalTime(globalTimer)}`} color={COLORS.cyan} />
                   ) : null}
+                  {syncStatus === 'saving' ? (
+                    <MetaPill text="SAUVEGARDE SCORES..." color={COLORS.textSecondary} />
+                  ) : syncStatus === 'saved' ? (
+                    <MetaPill text="✓ SCORES ENREGISTRÉS" color={COLORS.green} />
+                  ) : syncStatus === 'error' ? (
+                    <TouchableOpacity onPress={persistRaceResult} accessibilityRole="button">
+                      <MetaPill text="⚠ ERREUR SYNC • RÉESSAYER" color={COLORS.red} />
+                    </TouchableOpacity>
+                  ) : null}
                 </View>
               )}
+              {syncStatus === 'error' && syncError ? (
+                <Text style={styles.syncErrorText}>{syncError}</Text>
+              ) : null}
             </View>
           </Animated.View>
 
@@ -416,6 +466,14 @@ export default function PodiumScreen({ route, navigation }) {
               bgColor={COLORS.yellow}
             />
           )}
+          {isGameOver && (
+            <FlandersButton
+              label="TABLEAU DES SCORES  →"
+              onPress={() => navigation.navigate('Scoreboard', { stageId: stageKey || 'all' })}
+              bgColor={COLORS.cyan}
+              variant="outline"
+            />
+          )}
           <FlandersButton
             label={isGameOver ? 'MENU PRINCIPAL  →' : '✖  QUITTER LA PARTIE'}
             onPress={handleQuitPress}
@@ -515,6 +573,12 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 8,
     marginTop: 10,
+  },
+  syncErrorText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.red,
+    fontSize: 10,
+    marginTop: 6,
   },
 
   podiumStage: {

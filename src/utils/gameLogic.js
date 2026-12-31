@@ -1,5 +1,5 @@
 // src/utils/gameLogic.js
-import { secureRandom } from './security.js';
+import { secureRandom, generateSecureId } from './security.js';
 
 export const PIF_PAF_DURATION = 600; // 10 minutes en secondes
 
@@ -28,6 +28,7 @@ export function createInitialRaceState(players, stageKey, stage, randomFn = secu
   }));
 
   return {
+    raceUid: generateSecureId('race'),
     stageKey,
     stageLength,
     globalTimer: 0,

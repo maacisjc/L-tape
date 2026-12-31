@@ -22,7 +22,7 @@ export const COLORS = {
   textSecondary: '#A0A0A0',
   textMuted: '#686868',
 
-  // Signature Flanders Classics flat palette (from user reference photos)
+  // Signature Flanders Classics flat palette
   yellow: '#F7E300', // Flanders Yellow (ROAD / De Ronde)
   red: '#E30613',    // CX Red
   purple: '#8B2D7A', // Gravel Purple
@@ -89,8 +89,11 @@ export const SHAPES = {
 };
 
 export const LAYOUT = {
-  maxContentWidth: 840,
+  maxContentWidth: 1080,
+  maxRaceWidth: 1280,
   maxNarrowWidth: 560,
+  tabletBreakpoint: 720,
+  desktopBreakpoint: 1024,
 };
 
 export function getInkForColor(hex) {
@@ -132,14 +135,48 @@ export function injectWebFlandersStyles() {
         -moz-osx-font-smoothing: grayscale;
         margin: 0;
         padding: 0;
+        height: 100%;
+        height: 100dvh;
+        overscroll-behavior: none;
+        touch-action: manipulation;
+      }
+      body {
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
       }
       * {
         box-sizing: border-box;
         -webkit-tap-highlight-color: transparent;
       }
+      [role="button"], button, a {
+        cursor: pointer;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: manipulation;
+      }
+      [aria-disabled="true"], button:disabled {
+        cursor: not-allowed;
+      }
+      input, textarea {
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      input:focus {
+        outline: none;
+        border-color: #F7E300 !important;
+      }
+      [role="button"]:focus-visible, button:focus-visible, a:focus-visible {
+        outline: 2px solid #F7E300;
+        outline-offset: 2px;
+      }
+      @media (hover: hover) and (pointer: fine) {
+        [role="button"]:not([aria-disabled="true"]):hover {
+          filter: brightness(1.06);
+        }
+      }
       ::-webkit-scrollbar {
-        width: 6px;
-        height: 6px;
+        width: 7px;
+        height: 7px;
       }
       ::-webkit-scrollbar-track {
         background: #0A0A0A;
@@ -149,9 +186,6 @@ export function injectWebFlandersStyles() {
       }
       ::-webkit-scrollbar-thumb:hover {
         background: #F7E300;
-      }
-      input:focus {
-        outline: none;
       }
     `;
     document.head.appendChild(style);

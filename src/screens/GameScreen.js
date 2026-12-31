@@ -12,6 +12,7 @@ import {
   Animated,
   ScrollView,
   AppState,
+  Platform,
   useWindowDimensions,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
@@ -35,16 +36,17 @@ import {
   formatGlobalTime,
 } from '../utils/gameLogic';
 import { saveActiveRace, clearActiveRace } from '../utils/storage';
-import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
+import { useScreenWakeLock } from '../utils/useScreenWakeLock';
+import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
+import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
 import {
   SectorBadge,
   CobbleRibbon,
   FlandersButton,
 } from '../components/FlandersUI';
 
-const CH = 185;
 const CHART_PAD_X = 18;
-const MAX_RACE_WIDTH = 940;
+const MAX_RACE_WIDTH = LAYOUT.maxRaceWidth;
 
 export default function GameScreen({ route, navigation }) {
   useKeepAwake();
@@ -52,6 +54,8 @@ export default function GameScreen({ route, navigation }) {
   const { width: SW, height: SH } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
+  const useNativeDriver = Platform.OS !== 'web';
+  const CH = SH < 520 ? 114 : SH < 680 ? 148 : 185;
 
   const { players: initP = [], stageKey, restoredRace = null } = route.params || {};
   const currentStage = STAGES[stageKey] || null;
@@ -107,6 +111,9 @@ export default function GameScreen({ route, navigation }) {
     showQuitConfirm ||
     raceFinished;
 
+  // Maintien l'écran allumé sur Web (Safari/Chrome mobile, tablette, PC)
+  useScreenWakeLock(!isEffectivelyPaused);
+
   const effectivePausedRef = useRef(isEffectivelyPaused);
   useEffect(() => {
     const wasPaused = effectivePausedRef.current;
@@ -144,6 +151,31 @@ export default function GameScreen({ route, navigation }) {
       }
     });
     return () => sub.remove();
+  }, []);
+
+  // Sauvegarde immédiate et protection contre la fermeture accidentelle d'onglet sur Web
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return undefined;
+
+    const handlePageHide = () => {
+      if (!isRaceOver(raceRef.current)) {
+        saveActiveRace(raceRef.current);
+      }
+    };
+
+    const handleBeforeUnload = (e) => {
+      if (allowExitRef.current || isRaceOver(raceRef.current)) return;
+      saveActiveRace(raceRef.current);
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
   }, []);
 
   useEffect(() => {
@@ -325,13 +357,57 @@ export default function GameScreen({ route, navigation }) {
     navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
   };
 
+  // Raccourcis clavier natifs sur ordinateur (Espace/P = Pause, Échap = Fermer/Quitter, 1-9/0 = Coureur 1-10)
+  useKeyboardShortcuts(
+    (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (ravitoLevel !== null) setRavitoLevel(null);
+        else if (sprintAlertPlayer !== null) setSprintAlertPlayer(null);
+        else if (puncturePlayer !== null) setPuncturePlayer(null);
+        else if (showPifPafRanking) {
+          setShowPifPafRanking(false);
+          setPifPafRanking([]);
+        } else if (showQuitConfirm) setShowQuitConfirm(false);
+        else if (paused) setPaused(false);
+        else setShowQuitConfirm(true);
+        return;
+      }
+
+      const anyModalOpen =
+        ravitoLevel !== null ||
+        sprintAlertPlayer !== null ||
+        puncturePlayer !== null ||
+        showPifPafRanking ||
+        showQuitConfirm;
+
+      if (anyModalOpen) return;
+
+      if (e.key === ' ' || e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setPaused((curr) => !curr);
+        return;
+      }
+
+      if (!effectivePausedRef.current && /^[0-9]$/.test(e.key)) {
+        const idx = e.key === '0' ? 9 : parseInt(e.key, 10) - 1;
+        const target = raceRef.current.ps?.[idx];
+        if (target) {
+          e.preventDefault();
+          handlePress(target.id);
+        }
+      }
+    },
+    isFocused
+  );
+
   // --- GÉOMÉTRIE DU GRAPHE SVG ---
   const shellWidth = Math.min(SW, MAX_RACE_WIDTH);
   const chartWidth = Math.max(260, shellWidth - 20);
   const innerChartWidth = chartWidth - CHART_PAD_X * 2;
   const allHeights = Object.values(stageHeights);
   const maxHeight = Math.max(...allHeights, 100);
-  const PADDING_TOP = 42;
+  const PADDING_TOP = CH < 140 ? 28 : 42;
   const PADDING_BOTTOM = 16;
   const DRAWING_HEIGHT = CH - PADDING_TOP - PADDING_BOTTOM;
   const scaleFactor = DRAWING_HEIGHT / maxHeight;
@@ -339,7 +415,7 @@ export default function GameScreen({ route, navigation }) {
 
   const getY = useCallback(
     (h) => CH - PADDING_BOTTOM - (h || 0) * scaleFactor,
-    [scaleFactor]
+    [CH, scaleFactor]
   );
 
   const { linePoints, fillPoints, ravitoCoords, finishCoord } = useMemo(() => {
@@ -362,7 +438,7 @@ export default function GameScreen({ route, navigation }) {
       ravitoCoords: coords.filter((c) => c.isRavito),
       finishCoord: coords[coords.length - 1] || null,
     };
-  }, [STAGE_LENGTH, stageHeights, stageData, step, getY]);
+  }, [STAGE_LENGTH, stageHeights, stageData, step, getY, CH]);
 
   // --- CLASSEMENT & POSITIONS EMPILÉES ---
   const { ps, spr, st, pifPafPendingRanking, ranking, globalTimer } = raceState;
@@ -472,8 +548,8 @@ export default function GameScreen({ route, navigation }) {
       if (!pulseRef.current) {
         pulseRef.current = Animated.loop(
           Animated.sequence([
-            Animated.timing(pulseAnim, { toValue: 1.06, duration: 400, useNativeDriver: true }),
-            Animated.timing(pulseAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
+            Animated.timing(pulseAnim, { toValue: 1.06, duration: 400, useNativeDriver }),
+            Animated.timing(pulseAnim, { toValue: 1, duration: 400, useNativeDriver }),
           ])
         );
         pulseRef.current.start();
@@ -489,18 +565,21 @@ export default function GameScreen({ route, navigation }) {
         pulseRef.current = null;
       }
     };
-  }, [hasUrgent, isEffectivelyPaused, pulseAnim]);
+  }, [hasUrgent, isEffectivelyPaused, pulseAnim, useNativeDriver]);
 
-  // --- CALCUL RESPONSIVE DES CARTES ---
-  const maxCols = shellWidth >= 720 ? 4 : ps.length <= 4 ? 2 : 3;
+  // --- CALCUL RESPONSIVE DES CARTES (Mobile portrait/paysage, Tablette, Ordinateur) ---
+  const showDesktopHints = Platform.OS === 'web' && SW >= 900 && SH >= 580;
+  const maxCols =
+    shellWidth >= 1060 ? 5 : shellWidth >= 720 ? 4 : ps.length <= 4 ? 2 : 3;
   const numColumns = Math.max(1, Math.min(ps.length || 1, maxCols));
-  const headerAreaHeight = 258 + Math.max(insets.top, 20) + (ranking.length > 0 ? 36 : 0);
+  const headerAreaHeight =
+    CH + 74 + Math.max(insets.top, 20) + (ranking.length > 0 ? 36 : 0) + (showDesktopHints ? 26 : 0);
   const bannerHeight = (spr && st > 0) || pifPafPendingRanking || allEliminated ? 44 : 0;
   const availableGridHeight = Math.max(180, SH - headerAreaHeight - bannerHeight - insets.bottom);
   const rows = Math.max(1, Math.ceil(ps.length / numColumns));
   const idealCardHeight = Math.floor(availableGridHeight / rows) - 10;
   const MIN_READABLE_CARD_H = 94;
-  const dynamicCardHeight = Math.min(136, Math.max(MIN_READABLE_CARD_H, idealCardHeight));
+  const dynamicCardHeight = Math.min(148, Math.max(MIN_READABLE_CARD_H, idealCardHeight));
   const needsScroll = rows * (dynamicCardHeight + 10) > availableGridHeight;
   const gridPadding = 10;
   const cardMargin = 4;
@@ -587,6 +666,8 @@ export default function GameScreen({ route, navigation }) {
           onPress={() => handlePress(item.id)}
           disabled={isEffectivelyPaused || item.dnf || item.f || item.dope}
           activeOpacity={0.82}
+          accessibilityRole="button"
+          accessibilityLabel={`Valider le niveau de ${item.name}`}
         >
           {/* Ligne du haut : dossard/photo + nom + position */}
           <View style={s.topRow}>
@@ -706,6 +787,7 @@ export default function GameScreen({ route, navigation }) {
               <TouchableOpacity
                 style={s.iconSquareBtn}
                 onPress={() => setShowQuitConfirm(true)}
+                accessibilityRole="button"
                 accessibilityLabel="Quitter la course"
               >
                 <Text style={s.exitIcon}>←</Text>
@@ -730,6 +812,7 @@ export default function GameScreen({ route, navigation }) {
               <TouchableOpacity
                 style={[s.iconSquareBtn, paused && { borderColor: COLORS.yellow, backgroundColor: COLORS.yellow }]}
                 onPress={() => setPaused((p) => !p)}
+                accessibilityRole="button"
                 accessibilityLabel={paused ? 'Reprendre' : 'Mettre en pause'}
               >
                 <Text style={[s.pauseIcon, paused && { color: COLORS.ink }]}>
@@ -754,7 +837,7 @@ export default function GameScreen({ route, navigation }) {
           )}
 
           {/* CADRE PROFIL ALTIMÉTRIQUE */}
-          <View style={[s.chartFrame, { width: chartWidth }]}>
+          <View style={[s.chartFrame, { width: chartWidth, height: CH }]}>
             <Svg height={CH} width={chartWidth}>
               <Defs>
                 <LinearGradient id="grad" x1="0" y1="0" x2="0" y2="1">
@@ -905,6 +988,15 @@ export default function GameScreen({ route, navigation }) {
             >
               <Text style={s.endElimBtnText}>TERMINER</Text>
             </TouchableOpacity>
+          </View>
+        )}
+
+        {/* BARRE DE RACCOURCIS CLAVIER (DESKTOP WEB) */}
+        {showDesktopHints && (
+          <View style={s.desktopHintBar}>
+            <Text style={s.desktopHintText}>
+              RACCOURCIS : [ESPACE / P] PAUSE  •  [1–9 / 0] VALIDER COUREUR  •  [ÉCHAP] QUITTER
+            </Text>
           </View>
         )}
 
@@ -1304,13 +1396,24 @@ const s = StyleSheet.create({
   },
 
   chartFrame: {
-    height: CH,
     position: 'relative',
     backgroundColor: COLORS.bgDeep,
     borderWidth: 1,
     borderColor: COLORS.border,
     overflow: 'hidden',
     ...SHAPES.tile,
+  },
+  desktopHintBar: {
+    width: '100%',
+    paddingHorizontal: 14,
+    paddingVertical: 4,
+    alignItems: 'center',
+  },
+  desktopHintText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 10,
+    letterSpacing: 1,
   },
 
   ball: {

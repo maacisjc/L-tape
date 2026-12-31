@@ -1,5 +1,5 @@
 // src/screens/PlayersScreen.js
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -13,10 +13,21 @@ import {
   Animated,
   KeyboardAvoidingView,
   Platform,
+  ScrollView,
+  useWindowDimensions,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import { loadPlayers, savePlayers } from '../utils/storage';
+import {
+  MAX_PLAYERS,
+  MAX_NAME_LENGTH,
+  sanitizePlayerName,
+  generateSecureId,
+} from '../utils/security';
+import { pickWebPortraitFile, sanitizePickedImageUri } from '../utils/imageSecurity';
+import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
 import {
   BroadcastHeader,
@@ -26,11 +37,12 @@ import {
   CobbleRibbon,
 } from '../components/FlandersUI';
 
-const MAX_PLAYERS = 14;
-const MAX_NAME_LENGTH = 24;
-
 export default function PlayersScreen({ navigation }) {
+  const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const useNativeDriver = Platform.OS !== 'web';
+
   const [players, setPlayers] = useState([]);
   const [hydrated, setHydrated] = useState(false);
 
@@ -64,24 +76,31 @@ export default function PlayersScreen({ navigation }) {
     }
   }, [players, hydrated]);
 
-  const showNotice = (msg) => {
+  const showNotice = useCallback((msg) => {
     setFeedbackMsg(msg);
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
     feedbackTimerRef.current = setTimeout(() => {
       setFeedbackMsg(null);
-    }, 3200);
-  };
+    }, 3400);
+  }, []);
 
   const shake = () => {
     Animated.sequence([
-      Animated.timing(shakeAnim, { toValue: 8, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: -8, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 6, duration: 60, useNativeDriver: true }),
-      Animated.timing(shakeAnim, { toValue: 0, duration: 60, useNativeDriver: true }),
+      Animated.timing(shakeAnim, { toValue: 8, duration: 60, useNativeDriver }),
+      Animated.timing(shakeAnim, { toValue: -8, duration: 60, useNativeDriver }),
+      Animated.timing(shakeAnim, { toValue: 6, duration: 60, useNativeDriver }),
+      Animated.timing(shakeAnim, { toValue: 0, duration: 60, useNativeDriver }),
     ]).start();
   };
 
   const pickPhoto = async () => {
+    if (Platform.OS === 'web') {
+      const { uri, error } = await pickWebPortraitFile({ capture: true });
+      if (error) showNotice(error);
+      if (uri) setNewPlayerPhoto(uri);
+      return;
+    }
+
     try {
       const { status } = await ImagePicker.requestCameraPermissionsAsync();
       if (status !== 'granted') {
@@ -94,8 +113,9 @@ export default function PlayersScreen({ navigation }) {
         aspect: [1, 1],
       });
       if (!res.canceled) {
-        const uri = res.assets?.[0]?.uri;
-        if (uri) setNewPlayerPhoto(uri);
+        const safeUri = await sanitizePickedImageUri(res.assets?.[0]?.uri);
+        if (safeUri) setNewPlayerPhoto(safeUri);
+        else showNotice('Format photo non valide.');
       }
     } catch (err) {
       console.warn('pickPhoto error:', err);
@@ -104,13 +124,18 @@ export default function PlayersScreen({ navigation }) {
   };
 
   const pickFromGallery = async () => {
+    if (Platform.OS === 'web') {
+      const { uri, error } = await pickWebPortraitFile({ capture: false });
+      if (error) showNotice(error);
+      if (uri) setNewPlayerPhoto(uri);
+      return;
+    }
+
     try {
-      if (Platform.OS !== 'web') {
-        const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (status !== 'granted') {
-          showNotice("Autorise l'accès aux photos dans les réglages.");
-          return;
-        }
+      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (status !== 'granted') {
+        showNotice("Autorise l'accès aux photos dans les réglages.");
+        return;
       }
       const res = await ImagePicker.launchImageLibraryAsync({
         quality: 0.6,
@@ -118,8 +143,9 @@ export default function PlayersScreen({ navigation }) {
         aspect: [1, 1],
       });
       if (!res.canceled) {
-        const uri = res.assets?.[0]?.uri;
-        if (uri) setNewPlayerPhoto(uri);
+        const safeUri = await sanitizePickedImageUri(res.assets?.[0]?.uri);
+        if (safeUri) setNewPlayerPhoto(safeUri);
+        else showNotice('Format photo non valide.');
       }
     } catch (err) {
       console.warn('pickFromGallery error:', err);
@@ -127,7 +153,7 @@ export default function PlayersScreen({ navigation }) {
     }
   };
 
-  const openAddModal = () => {
+  const openAddModal = useCallback(() => {
     if (players.length >= MAX_PLAYERS) {
       showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
       return;
@@ -136,7 +162,7 @@ export default function PlayersScreen({ navigation }) {
     setNewPlayerName('');
     setNewPlayerPhoto(null);
     setModalVisible(true);
-  };
+  }, [players.length, showNotice]);
 
   const openEditModal = (player) => {
     setEditingPlayerId(player.id);
@@ -145,16 +171,16 @@ export default function PlayersScreen({ navigation }) {
     setModalVisible(true);
   };
 
-  const closeModal = () => {
+  const closeModal = useCallback(() => {
     setModalVisible(false);
     setEditingPlayerId(null);
     setNewPlayerName('');
     setNewPlayerPhoto(null);
-  };
+  }, []);
 
   const handleSavePlayer = () => {
-    const trimmed = newPlayerName.trim();
-    if (!trimmed) {
+    const cleaned = sanitizePlayerName(newPlayerName);
+    if (!cleaned) {
       shake();
       return;
     }
@@ -162,7 +188,7 @@ export default function PlayersScreen({ navigation }) {
     if (editingPlayerId) {
       setPlayers((curr) =>
         curr.map((p) =>
-          p.id === editingPlayerId ? { ...p, name: trimmed, photo: newPlayerPhoto } : p
+          p.id === editingPlayerId ? { ...p, name: cleaned, photo: newPlayerPhoto } : p
         )
       );
       closeModal();
@@ -176,21 +202,21 @@ export default function PlayersScreen({ navigation }) {
     }
 
     const newPlayer = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      name: trimmed,
+      id: generateSecureId('p'),
+      name: cleaned,
       photo: newPlayerPhoto,
     };
     setPlayers((curr) => [...curr, newPlayer]);
     closeModal();
   };
 
-  const handleContinue = () => {
+  const handleContinue = useCallback(() => {
     if (players.length < 2) {
       showNotice('Il faut au moins 2 coureurs pour lancer la course !');
       return;
     }
     navigation.navigate('StageSelection', { players });
-  };
+  }, [players, navigation, showNotice]);
 
   const removePlayer = (id) => {
     setPlayers((curr) => curr.filter((p) => p.id !== id));
@@ -201,9 +227,34 @@ export default function PlayersScreen({ navigation }) {
     setConfirmClearVisible(false);
   };
 
+  useKeyboardShortcuts(
+    (e) => {
+      if (e.key === 'Escape') {
+        if (modalVisible) closeModal();
+        else if (confirmClearVisible) setConfirmClearVisible(false);
+        return;
+      }
+      if (modalVisible || confirmClearVisible) return;
+      if (e.key === '+' || e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openAddModal();
+      } else if (e.key === 'Enter' && players.length >= 2) {
+        e.preventDefault();
+        handleContinue();
+      }
+    },
+    isFocused
+  );
+
   const canAdd = players.length < MAX_PLAYERS;
   const fillRatio = players.length / MAX_PLAYERS;
   const countStr = `${String(players.length).padStart(2, '0')} / ${MAX_PLAYERS}`;
+  const isWide = width >= LAYOUT.tabletBreakpoint;
+  const numColumns = isWide ? 2 : 1;
+  const isTouchWeb =
+    Platform.OS === 'web' &&
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
 
   return (
     <View style={styles.container}>
@@ -224,7 +275,12 @@ export default function PlayersScreen({ navigation }) {
         topInset={insets.top}
         rightAction={
           players.length > 0 ? (
-            <TouchableOpacity onPress={() => setConfirmClearVisible(true)} style={styles.clearAllBtn}>
+            <TouchableOpacity
+              onPress={() => setConfirmClearVisible(true)}
+              style={styles.clearAllBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Effacer tous les coureurs"
+            >
               <Text style={styles.clearAllText}>EFFACER</Text>
             </TouchableOpacity>
           ) : null
@@ -251,7 +307,7 @@ export default function PlayersScreen({ navigation }) {
         </View>
       )}
 
-      {/* LISTE DES COUREURS (style secteurs Tour des Flandres Image 1) */}
+      {/* LISTE DES COUREURS (2 colonnes sur Tablette/Desktop, 1 colonne sur Mobile) */}
       <View style={styles.listContainer}>
         {players.length === 0 ? (
           <View style={styles.emptyContainer}>
@@ -272,18 +328,23 @@ export default function PlayersScreen({ navigation }) {
           </View>
         ) : (
           <FlatList
+            key={`players-${numColumns}`}
             data={players}
+            numColumns={numColumns}
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.listContent}
+            columnWrapperStyle={isWide ? { gap: 10 } : undefined}
             showsVerticalScrollIndicator={false}
             renderItem={({ item, index }) => {
               const dossard = String(index + 1).padStart(2, '0');
               return (
-                <View style={styles.playerCard}>
+                <View style={[styles.playerCard, isWide && { flex: 1 }]}>
                   <TouchableOpacity
                     style={styles.playerLeft}
                     onPress={() => openEditModal(item)}
                     activeOpacity={0.78}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Modifier ${item.name}`}
                   >
                     <SectorBadge
                       type="number"
@@ -311,6 +372,7 @@ export default function PlayersScreen({ navigation }) {
                   <TouchableOpacity
                     style={styles.deleteBtn}
                     onPress={() => removePlayer(item.id)}
+                    accessibilityRole="button"
                     accessibilityLabel={`Retirer ${item.name}`}
                   >
                     <Text style={styles.deleteBtnText}>✕</Text>
@@ -350,80 +412,95 @@ export default function PlayersScreen({ navigation }) {
             style={styles.modalKeyboardWrap}
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           >
-            <Animated.View style={[styles.modalContent, { transform: [{ translateX: shakeAnim }] }]}>
-              <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
-              <View style={styles.modalBody}>
-                <Text style={styles.modalEyebrow}>
-                  {editingPlayerId ? 'ÉDITION DOSSARD' : 'NOUVEL ENGAGÉ'}
-                </Text>
-                <Text style={styles.modalTitle}>
-                  {editingPlayerId ? 'MODIFIER LE COUREUR' : 'AJOUTER UN COUREUR'}
-                </Text>
+            <ScrollView
+              contentContainerStyle={styles.modalScrollCenter}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <Animated.View style={[styles.modalContent, { transform: [{ translateX: shakeAnim }] }]}>
+                <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
+                <View style={styles.modalBody}>
+                  <Text style={styles.modalEyebrow}>
+                    {editingPlayerId ? 'ÉDITION DOSSARD' : 'NOUVEL ENGAGÉ'}
+                  </Text>
+                  <Text style={styles.modalTitle}>
+                    {editingPlayerId ? 'MODIFIER LE COUREUR' : 'AJOUTER UN COUREUR'}
+                  </Text>
 
-                <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
-                <TextInput
-                  style={styles.input}
-                  placeholder="Ex: Michi_666"
-                  placeholderTextColor={COLORS.textMuted}
-                  value={newPlayerName}
-                  onChangeText={setNewPlayerName}
-                  maxLength={MAX_NAME_LENGTH}
-                  autoFocus={true}
-                  onSubmitEditing={handleSavePlayer}
-                  returnKeyType="done"
-                />
+                  <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Ex: Michi_666"
+                    placeholderTextColor={COLORS.textMuted}
+                    value={newPlayerName}
+                    onChangeText={setNewPlayerName}
+                    maxLength={MAX_NAME_LENGTH}
+                    autoFocus={true}
+                    onSubmitEditing={handleSavePlayer}
+                    returnKeyType="done"
+                  />
 
-                {/* PHOTO */}
-                <Text style={styles.inputLabel}>PORTRAIT (OPTIONNEL)</Text>
-                <View style={styles.photoSection}>
-                  <View style={styles.photoPreview}>
-                    {newPlayerPhoto ? (
-                      <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
-                    ) : (
-                      <Text style={styles.photoPlaceholderText}>
-                        {newPlayerName.trim() ? newPlayerName.trim().charAt(0).toUpperCase() : '?'}
-                      </Text>
-                    )}
-                  </View>
-                  <View style={styles.photoButtons}>
-                    {Platform.OS !== 'web' && (
-                      <TouchableOpacity style={styles.photoBtn} onPress={pickPhoto}>
-                        <Text style={styles.photoBtnText}>CAMÉRA</Text>
-                      </TouchableOpacity>
-                    )}
-                    <TouchableOpacity style={styles.photoBtn} onPress={pickFromGallery}>
-                      <Text style={styles.photoBtnText}>
-                        {Platform.OS === 'web' ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
-                      </Text>
-                    </TouchableOpacity>
-                    {newPlayerPhoto && (
+                  {/* PHOTO */}
+                  <Text style={styles.inputLabel}>PORTRAIT (OPTIONNEL • STOCKÉ EN LOCAL)</Text>
+                  <View style={styles.photoSection}>
+                    <View style={styles.photoPreview}>
+                      {newPlayerPhoto ? (
+                        <Image source={{ uri: newPlayerPhoto }} style={{ width: '100%', height: '100%' }} />
+                      ) : (
+                        <Text style={styles.photoPlaceholderText}>
+                          {newPlayerName.trim() ? newPlayerName.trim().charAt(0).toUpperCase() : '?'}
+                        </Text>
+                      )}
+                    </View>
+                    <View style={styles.photoButtons}>
+                      {(Platform.OS !== 'web' || isTouchWeb) && (
+                        <TouchableOpacity
+                          style={styles.photoBtn}
+                          onPress={pickPhoto}
+                          accessibilityRole="button"
+                        >
+                          <Text style={styles.photoBtnText}>CAMÉRA</Text>
+                        </TouchableOpacity>
+                      )}
                       <TouchableOpacity
-                        style={[styles.photoBtn, { borderColor: COLORS.red }]}
-                        onPress={() => setNewPlayerPhoto(null)}
+                        style={styles.photoBtn}
+                        onPress={pickFromGallery}
+                        accessibilityRole="button"
                       >
-                        <Text style={[styles.photoBtnText, { color: COLORS.red }]}>✕ SUPPRIMER</Text>
+                        <Text style={styles.photoBtnText}>
+                          {Platform.OS === 'web' && !isTouchWeb ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
+                        </Text>
                       </TouchableOpacity>
-                    )}
+                      {newPlayerPhoto && (
+                        <TouchableOpacity
+                          style={[styles.photoBtn, { borderColor: COLORS.red }]}
+                          onPress={() => setNewPlayerPhoto(null)}
+                          accessibilityRole="button"
+                        >
+                          <Text style={[styles.photoBtnText, { color: COLORS.red }]}>✕ SUPPRIMER</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  </View>
+
+                  {/* BOUTONS */}
+                  <View style={styles.modalButtons}>
+                    <FlandersButton
+                      label="ANNULER"
+                      onPress={closeModal}
+                      variant="ghost"
+                      style={{ flex: 1 }}
+                    />
+                    <FlandersButton
+                      label={editingPlayerId ? 'ENREGISTRER' : 'AJOUTER  →'}
+                      onPress={handleSavePlayer}
+                      bgColor={COLORS.yellow}
+                      style={{ flex: 1.3 }}
+                    />
                   </View>
                 </View>
-
-                {/* BOUTONS */}
-                <View style={styles.modalButtons}>
-                  <FlandersButton
-                    label="ANNULER"
-                    onPress={closeModal}
-                    variant="ghost"
-                    style={{ flex: 1 }}
-                  />
-                  <FlandersButton
-                    label={editingPlayerId ? 'ENREGISTRER' : 'AJOUTER  →'}
-                    onPress={handleSavePlayer}
-                    bgColor={COLORS.yellow}
-                    style={{ flex: 1.3 }}
-                  />
-                </View>
-              </View>
-            </Animated.View>
+              </Animated.View>
+            </ScrollView>
           </KeyboardAvoidingView>
         </View>
       </Modal>
@@ -468,7 +545,9 @@ const styles = StyleSheet.create({
 
   clearAllBtn: {
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 7,
+    minHeight: 34,
+    justifyContent: 'center',
     borderWidth: 1,
     borderColor: COLORS.borderStrong,
     backgroundColor: COLORS.surface,
@@ -543,7 +622,7 @@ const styles = StyleSheet.create({
   listContent: {
     paddingTop: 14,
     paddingBottom: 20,
-    gap: 8,
+    gap: 10,
   },
 
   emptyContainer: {
@@ -642,8 +721,8 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
   },
   deleteBtn: {
-    width: 34,
-    height: 34,
+    width: 38,
+    height: 38,
     justifyContent: 'center',
     alignItems: 'center',
     backgroundColor: COLORS.bgDeep,
@@ -688,8 +767,12 @@ const styles = StyleSheet.create({
   },
   modalKeyboardWrap: {
     width: '100%',
-    alignItems: 'center',
+    maxHeight: '100%',
+  },
+  modalScrollCenter: {
+    flexGrow: 1,
     justifyContent: 'center',
+    alignItems: 'center',
   },
   modalContent: {
     width: '100%',
@@ -771,7 +854,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.borderStrong,
     backgroundColor: COLORS.bgDeep,
-    paddingVertical: 10,
+    paddingVertical: 11,
     paddingHorizontal: 12,
     alignItems: 'center',
     ...SHAPES.badge,

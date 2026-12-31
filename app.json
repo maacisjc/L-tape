@@ -1,9 +1,9 @@
 {
   "expo": {
-    "name": "LetapeGame",
+    "name": "L'Étape",
     "slug": "LetapeGame",
-    "version": "1.0.0",
-    "orientation": "portrait",
+    "version": "2.8.0",
+    "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
     "newArchEnabled": true,
@@ -13,7 +13,11 @@
       "backgroundColor": "#0A0A0A"
     },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Permet de prendre une photo de portrait pour un coureur.",
+        "NSPhotoLibraryUsageDescription": "Permet de choisir un portrait de coureur depuis vos photos."
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -23,10 +27,17 @@
       "edgeToEdgeEnabled": true
     },
     "web": {
-      "bundler": "metro"
+      "bundler": "metro",
+      "lang": "fr",
+      "name": "L'Étape — Classics Series",
+      "shortName": "L'Étape",
+      "description": "Jeu de course cycliste festif en 4 étapes mythiques — jouable hors-ligne sur ordinateur, tablette et téléphone.",
+      "themeColor": "#0A0A0A",
+      "backgroundColor": "#0A0A0A",
+      "display": "standalone",
+      "orientation": "any",
+      "favicon": "./assets/favicon.png"
     },
     "githubUrl": "https://github.com/maacisjc/L-tape"
-    }
-  
+  }
 }
-

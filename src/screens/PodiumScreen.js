@@ -9,11 +9,14 @@ import {
   Image,
   Animated,
   Modal,
+  Platform,
   useWindowDimensions,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { clearActiveRace } from '../utils/storage';
 import { formatGlobalTime } from '../utils/gameLogic';
+import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
 import {
   FlandersMonogram,
@@ -50,6 +53,7 @@ const ConfettiPiece = ({ index, screenWidth, screenHeight }) => {
 
   const y = useRef(new Animated.Value(config.startY)).current;
   const rotate = useRef(new Animated.Value(0)).current;
+  const useNativeDriver = Platform.OS !== 'web';
 
   useEffect(() => {
     const loop = Animated.loop(
@@ -59,7 +63,7 @@ const ConfettiPiece = ({ index, screenWidth, screenHeight }) => {
           Animated.timing(y, {
             toValue: screenHeight + 40,
             duration: config.duration,
-            useNativeDriver: true,
+            useNativeDriver,
           }),
         ]),
         Animated.sequence([
@@ -67,14 +71,14 @@ const ConfettiPiece = ({ index, screenWidth, screenHeight }) => {
           Animated.timing(rotate, {
             toValue: 1,
             duration: config.duration,
-            useNativeDriver: true,
+            useNativeDriver,
           }),
         ]),
       ])
     );
     loop.start();
     return () => loop.stop();
-  }, [config.delay, config.duration, rotate, screenHeight, y]);
+  }, [config.delay, config.duration, rotate, screenHeight, y, useNativeDriver]);
 
   const spin = rotate.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '720deg'] });
 
@@ -102,9 +106,10 @@ const AnimatedConfetti = ({ width, height }) => (
   </View>
 );
 
-const PodiumPlace = ({ player, rank, delay }) => {
+const PodiumPlace = ({ player, rank, delay, compact = false }) => {
   const slideAnim = useRef(new Animated.Value(70)).current;
   const fadeAnim = useRef(new Animated.Value(0)).current;
+  const useNativeDriver = Platform.OS !== 'web';
 
   useEffect(() => {
     const anim = Animated.parallel([
@@ -112,20 +117,20 @@ const PodiumPlace = ({ player, rank, delay }) => {
         toValue: 0,
         duration: 480,
         delay,
-        useNativeDriver: true,
+        useNativeDriver,
       }),
       Animated.timing(fadeAnim, {
         toValue: 1,
         duration: 480,
         delay,
-        useNativeDriver: true,
+        useNativeDriver,
       }),
     ]);
     anim.start();
     return () => anim.stop();
-  }, [delay, fadeAnim, slideAnim]);
+  }, [delay, fadeAnim, slideAnim, useNativeDriver]);
 
-  const heights = { 1: 230, 2: 185, 3: 155 };
+  const heights = compact ? { 1: 185, 2: 152, 3: 132 } : { 1: 230, 2: 185, 3: 155 };
   const accentColors = { 1: COLORS.yellow, 2: COLORS.white, 3: COLORS.orange };
   const labels = { 1: '1ER', 2: '2ÈME', 3: '3ÈME' };
   const rankCode = `0${rank}`;
@@ -197,6 +202,8 @@ const PodiumPlace = ({ player, rank, delay }) => {
 export default function PodiumScreen({ route, navigation }) {
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const useNativeDriver = Platform.OS !== 'web';
 
   const {
     ranking = [],
@@ -213,12 +220,21 @@ export default function PodiumScreen({ route, navigation }) {
 
   useEffect(() => {
     const anim = Animated.parallel([
-      Animated.timing(titleAnim, { toValue: 1, duration: 500, useNativeDriver: true }),
-      Animated.spring(titleScale, { toValue: 1, tension: 80, friction: 7, useNativeDriver: true }),
+      Animated.timing(titleAnim, { toValue: 1, duration: 500, useNativeDriver }),
+      Animated.spring(titleScale, { toValue: 1, tension: 80, friction: 7, useNativeDriver }),
     ]);
     anim.start();
     return () => anim.stop();
-  }, [titleAnim, titleScale]);
+  }, [titleAnim, titleScale, useNativeDriver]);
+
+  useKeyboardShortcuts(
+    (e) => {
+      if (e.key === 'Escape' && confirmQuitVisible) {
+        setConfirmQuitVisible(false);
+      }
+    },
+    isFocused
+  );
 
   const goHome = async (clearSaved) => {
     if (clearSaved) {
@@ -302,9 +318,9 @@ export default function PodiumScreen({ route, navigation }) {
           {/* PODIUM */}
           {topThree.length > 0 && (
             <View style={styles.podiumStage}>
-              <PodiumPlace player={topThree[1]} rank={2} delay={180} />
-              <PodiumPlace player={topThree[0]} rank={1} delay={0} />
-              <PodiumPlace player={topThree[2]} rank={3} delay={340} />
+              <PodiumPlace player={topThree[1]} rank={2} delay={180} compact={height < 560} />
+              <PodiumPlace player={topThree[0]} rank={1} delay={0} compact={height < 560} />
+              <PodiumPlace player={topThree[2]} rank={3} delay={340} compact={height < 560} />
             </View>
           )}
 

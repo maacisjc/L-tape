@@ -1,4 +1,6 @@
 // src/utils/gameLogic.js
+import { secureRandom } from './security.js';
+
 export const PIF_PAF_DURATION = 600; // 10 minutes en secondes
 
 export function getStageLength(stage) {
@@ -6,7 +8,7 @@ export function getStageLength(stage) {
   return keys.length > 0 ? keys.length : 20;
 }
 
-export function createInitialRaceState(players, stageKey, stage, randomFn = Math.random) {
+export function createInitialRaceState(players, stageKey, stage, randomFn = secureRandom) {
   const stageData = stage?.data || {};
   const stageLength = getStageLength(stage);
   const minPuncture = Math.min(4, Math.max(2, stageLength - 2));

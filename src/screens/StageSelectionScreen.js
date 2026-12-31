@@ -1,5 +1,5 @@
 // src/screens/StageSelectionScreen.js
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -8,12 +8,15 @@ import {
   FlatList,
   Modal,
   StatusBar,
+  ScrollView,
   useWindowDimensions,
 } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Polyline, Defs, LinearGradient, Stop, Path, Line, Rect } from 'react-native-svg';
 import { STAGES, STAGES_LIST } from '../data/StagesData';
 import { clearActiveRace } from '../utils/storage';
+import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
 import {
   BroadcastHeader,
@@ -139,6 +142,7 @@ const StageDetailChart = ({ stage, width, height }) => {
 export default function StageSelectionScreen({ navigation, route }) {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const { players = [] } = route.params || {};
 
   const [selectedStage, setSelectedStage] = useState(null);
@@ -150,13 +154,32 @@ export default function StageSelectionScreen({ navigation, route }) {
     setModalVisible(true);
   };
 
-  const handleStartRace = async () => {
+  const handleStartRace = useCallback(async () => {
     if (!selectedStage || players.length < 2) return;
     await clearActiveRace();
     navigation.navigate('Race', { stageKey: selectedStage.id, players });
-  };
+  }, [selectedStage, players, navigation]);
 
-  const isWide = width >= 760;
+  useKeyboardShortcuts(
+    (e) => {
+      if (e.key === 'Escape') {
+        if (modalVisible) setModalVisible(false);
+        return;
+      }
+      if (modalVisible) return;
+      const num = parseInt(e.key, 10);
+      if (num >= 1 && num <= STAGES_LIST.length) {
+        e.preventDefault();
+        setSelectedStage(STAGES_LIST[num - 1]);
+      } else if (e.key === 'Enter' && selectedStage && players.length >= 2) {
+        e.preventDefault();
+        handleStartRace();
+      }
+    },
+    isFocused
+  );
+
+  const isWide = width >= 700;
   const numColumns = isWide ? 2 : 1;
   const containerW = Math.min(width, LAYOUT.maxContentWidth);
   const cardInnerW = isWide ? Math.floor((containerW - 54) / 2) - 28 : containerW - 68;
@@ -214,6 +237,8 @@ export default function StageSelectionScreen({ navigation, route }) {
                 ]}
                 onPress={() => setSelectedStage(item)}
                 activeOpacity={0.86}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isSelected }}
               >
                 {/* BANNER HAUT COULEUR FLANDERS CLASSICS (Image 3) */}
                 <View style={[styles.cardCategoryBanner, { backgroundColor: item.color }]}>
@@ -297,6 +322,7 @@ export default function StageSelectionScreen({ navigation, route }) {
                     style={styles.infoButton}
                     onPress={() => openInfo(item)}
                     activeOpacity={0.75}
+                    accessibilityRole="button"
                   >
                     <Text style={[styles.infoButtonText, { color: item.color }]}>
                       PROFIL & DÉTAILS  →
@@ -335,6 +361,11 @@ export default function StageSelectionScreen({ navigation, route }) {
         onRequestClose={() => setModalVisible(false)}
       >
         <View style={styles.modalOverlay}>
+          <ScrollView
+            contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', alignItems: 'center', width: '100%' }}
+            style={{ width: '100%' }}
+            showsVerticalScrollIndicator={false}
+          >
           <View style={styles.modalContent}>
             {infoStage && infoStageFull && (
               <>
@@ -434,6 +465,7 @@ export default function StageSelectionScreen({ navigation, route }) {
               </>
             )}
           </View>
+          </ScrollView>
         </View>
       </Modal>
     </View>

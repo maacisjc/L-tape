@@ -2,7 +2,7 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import Svg, { Rect, Polygon, Polyline, Path, Line, Defs, LinearGradient, Stop } from 'react-native-svg';
-import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
+import { COLORS, FONTS, SHAPES, LAYOUT, getInkForColor } from '../theme/flandersTheme';
 
 /**
  * Pixel-cobble modular monogram inspired by the FLCS emblem (Images 1 & 2)
@@ -266,7 +266,13 @@ export function BroadcastHeader({
         {/* Top nav row */}
         <View style={ui.headerTopRow}>
           {onBack ? (
-            <TouchableOpacity onPress={onBack} style={ui.backBtn} activeOpacity={0.75}>
+            <TouchableOpacity
+              onPress={onBack}
+              style={ui.backBtn}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel={backLabel}
+            >
               <Text style={ui.backArrow}>←</Text>
               <Text style={ui.backLabel}>{backLabel}</Text>
             </TouchableOpacity>
@@ -318,6 +324,8 @@ export function FlandersButton({
       onPress={onPress}
       disabled={disabled}
       activeOpacity={0.82}
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
       style={[
         ui.btnBase,
         isOutline && { backgroundColor: COLORS.surface, borderWidth: 1.5, borderColor: disabled ? COLORS.border : bgColor },
@@ -388,7 +396,7 @@ const ui = StyleSheet.create({
   },
   headerInner: {
     width: '100%',
-    maxWidth: 840,
+    maxWidth: LAYOUT.maxContentWidth,
     alignSelf: 'center',
     paddingHorizontal: 20,
   },
@@ -453,7 +461,8 @@ const ui = StyleSheet.create({
   },
   btnBase: {
     ...SHAPES.button,
-    paddingVertical: 15,
+    minHeight: 44,
+    paddingVertical: 14,
     paddingHorizontal: 22,
     alignItems: 'center',
     justifyContent: 'center',

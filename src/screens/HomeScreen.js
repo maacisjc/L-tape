@@ -1,5 +1,5 @@
 // src/screens/HomeScreen.js
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -20,6 +20,8 @@ import logoImg from '../../assets/logo-etape.jpeg';
 import { STAGES, STAGES_LIST } from '../data/StagesData';
 import { loadActiveRace, clearActiveRace } from '../utils/storage';
 import { formatGlobalTime } from '../utils/gameLogic';
+import { usePwaInstall } from '../utils/pwa';
+import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
 import {
   FlandersMonogram,
@@ -46,12 +48,14 @@ const GhostBike = ({ opacity }) => (
 );
 
 export default function HomeScreen({ navigation }) {
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
+  const { canInstallNative, showIosInstallHint, promptInstall } = usePwaInstall();
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [savedRace, setSavedRace] = useState(null);
+  const [iosGuideExpanded, setIosGuideExpanded] = useState(false);
 
   const useNativeDriver = Platform.OS !== 'web';
   const logoOpacity = useRef(new Animated.Value(1)).current;
@@ -96,7 +100,7 @@ export default function HomeScreen({ navigation }) {
     };
   }, [isFocused, bikeMoveX, ghostBikeOpacity, logoOpacity]);
 
-  const handlePressPlay = () => {
+  const handlePressPlay = useCallback(() => {
     if (isPlaying) return;
     setIsPlaying(true);
 
@@ -127,7 +131,17 @@ export default function HomeScreen({ navigation }) {
         logoOpacity.setValue(1);
       }, 400);
     });
-  };
+  }, [isPlaying, ghostBikeOpacity, bikeMoveX, logoOpacity, width, navigation, useNativeDriver]);
+
+  useKeyboardShortcuts(
+    (e) => {
+      if (e.key === 'Enter' && !isPlaying) {
+        e.preventDefault();
+        handlePressPlay();
+      }
+    },
+    isFocused
+  );
 
   const handleResumeRace = () => {
     if (!savedRace) return;
@@ -143,10 +157,16 @@ export default function HomeScreen({ navigation }) {
     setSavedRace(null);
   };
 
-  const posterWidth = Math.min(width - 28, 480);
-  const logoHeight = Math.round(posterWidth * 0.56);
+  const isWideDesktop = width >= 860;
+  const posterWidth = isWideDesktop ? Math.min(width - 48, 920) : Math.min(width - 28, 480);
+  const logoStageWidth = isWideDesktop ? Math.round(posterWidth * 0.48) : posterWidth;
+  const logoHeight = isWideDesktop
+    ? Math.max(260, Math.min(340, Math.round(height * 0.45)))
+    : Math.min(270, Math.round(posterWidth * 0.56));
   const savedStage = savedRace ? STAGES[savedRace.stageKey] : null;
-  const sparkWidth = Math.min(posterWidth - 48, 220);
+  const sparkWidth = isWideDesktop
+    ? Math.min(Math.round(posterWidth * 0.48) - 130, 240)
+    : Math.min(posterWidth - 130, 220);
 
   return (
     <View style={[styles.container, { paddingTop: insets.top, paddingBottom: Math.max(insets.bottom, 12) }]}>
@@ -156,9 +176,9 @@ export default function HomeScreen({ navigation }) {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* CARTE POSTER FLANDERS CLASSICS */}
+        {/* CARTE POSTER FLANDERS CLASSICS (2 colonnes sur Desktop/Tablette large, vertical sur Mobile) */}
         <View style={[styles.posterCard, { width: posterWidth }]}>
-          {/* Bande haute jaune + badge monogramme coin droit (style affiche Image 2) */}
+          {/* Bande haute jaune + badge monogramme coin droit */}
           <View style={styles.posterTopBand}>
             <View style={styles.topBandLeft}>
               <SectorBadge type="cobble" size={22} bgColor={COLORS.ink} inkColor={COLORS.yellow} />
@@ -169,7 +189,7 @@ export default function HomeScreen({ navigation }) {
             </View>
           </View>
 
-          {/* Ruban damier pavés signature (Image 2) */}
+          {/* Ruban damier pavés signature */}
           <CobbleRibbon
             color={COLORS.yellow}
             bgColor={COLORS.bgDeep}
@@ -178,83 +198,100 @@ export default function HomeScreen({ navigation }) {
             width={posterWidth}
           />
 
-          {/* Zone Visuel Logo + Animation Vélo */}
-          <View style={[styles.logoStage, { height: logoHeight }]}>
-            <Animated.View style={[styles.logoWrapper, { opacity: logoOpacity }]}>
-              <Image
-                source={logoImg}
-                style={{ width: posterWidth - 32, height: logoHeight - 16 }}
-                resizeMode="contain"
-              />
-            </Animated.View>
-
-            <Animated.View
-              pointerEvents="none"
+          <View style={isWideDesktop ? styles.posterSplitRow : undefined}>
+            {/* Zone Visuel Logo + Animation Vélo */}
+            <View
               style={[
-                styles.animatedContainer,
-                { transform: [{ translateX: bikeMoveX }] },
+                styles.logoStage,
+                isWideDesktop
+                  ? {
+                      width: logoStageWidth,
+                      minHeight: logoHeight,
+                      borderBottomWidth: 0,
+                      borderRightWidth: 1,
+                      borderRightColor: COLORS.border,
+                    }
+                  : { height: logoHeight },
               ]}
             >
-              <GhostBike opacity={ghostBikeOpacity} />
-            </Animated.View>
-          </View>
+              <Animated.View style={[styles.logoWrapper, { opacity: logoOpacity }]}>
+                <Image
+                  source={logoImg}
+                  style={{ width: logoStageWidth - 36, height: logoHeight - 20 }}
+                  resizeMode="contain"
+                />
+              </Animated.View>
 
-          {/* Bloc éditorial broadcast (filet vertical blanc + méta pill + profil altimétrique) */}
-          <View style={styles.posterBody}>
-            <View style={styles.metaRow}>
-              <MetaPill text="EDITION 2026" color={COLORS.cyan} />
-              <Text style={styles.michiText}>PAR LE MICHI</Text>
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.animatedContainer,
+                  { transform: [{ translateX: bikeMoveX }] },
+                ]}
+              >
+                <GhostBike opacity={ghostBikeOpacity} />
+              </Animated.View>
             </View>
 
-            <View style={styles.broadcastTitleRow}>
-              <View style={styles.verticalHairline} />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.heroTitle}>L'ÉTAPE</Text>
-                <Text style={styles.heroSubtitle}>
-                  4 étapes mythiques • Jusqu'à 14 coureurs
-                </Text>
+            {/* Bloc éditorial broadcast */}
+            <View style={[styles.posterBody, isWideDesktop && styles.posterBodyWide]}>
+              <View style={styles.metaRow}>
+                <MetaPill text="EDITION 2026" color={COLORS.cyan} />
+                <Text style={styles.michiText}>PAR LE MICHI</Text>
               </View>
-            </View>
 
-            {/* Mini profil altimétrique style Eurosport (Image 1) */}
-            <View style={styles.profileStrip}>
-              <View>
-                <Text style={styles.profileLabel}>PARCOURS</Text>
-                <Text style={styles.profileStat}>4 CLASSIQUES</Text>
-              </View>
-              <ElevationSparkline
-                heights={STAGES.everest.heights}
-                width={sparkWidth}
-                height={38}
-                strokeColor={COLORS.white}
-                dotColor={COLORS.yellow}
-              />
-            </View>
-
-            {/* CTA Principal JOUER */}
-            <Animated.View style={{ transform: [{ scale: isPlaying ? 1 : pulseAnim }] }}>
-              <FlandersButton
-                label={isPlaying ? 'DÉPART EN COURS...' : 'LANCER UNE COURSE  →'}
-                onPress={handlePressPlay}
-                disabled={isPlaying}
-                bgColor={COLORS.yellow}
-                style={styles.playCta}
-                textStyle={styles.playCtaText}
-              />
-            </Animated.View>
-
-            {/* Palette des 4 étapes (clin d'œil Image 3) */}
-            <View style={styles.disciplineStrip}>
-              {STAGES_LIST.map((st) => (
-                <View key={st.id} style={[styles.disciplineChip, { backgroundColor: st.color }]}>
-                  <Text
-                    style={[styles.disciplineChipText, { color: getInkForColor(st.color) }]}
-                    numberOfLines={1}
-                  >
-                    {st.category}
+              <View style={styles.broadcastTitleRow}>
+                <View style={styles.verticalHairline} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.heroTitle, isWideDesktop && { fontSize: 40, lineHeight: 42 }]}>
+                    L'ÉTAPE
+                  </Text>
+                  <Text style={styles.heroSubtitle}>
+                    4 étapes mythiques • Jusqu'à 14 coureurs
                   </Text>
                 </View>
-              ))}
+              </View>
+
+              {/* Mini profil altimétrique style Eurosport */}
+              <View style={styles.profileStrip}>
+                <View>
+                  <Text style={styles.profileLabel}>PARCOURS</Text>
+                  <Text style={styles.profileStat}>4 CLASSIQUES</Text>
+                </View>
+                <ElevationSparkline
+                  heights={STAGES.everest.heights}
+                  width={Math.max(120, sparkWidth)}
+                  height={38}
+                  strokeColor={COLORS.white}
+                  dotColor={COLORS.yellow}
+                />
+              </View>
+
+              {/* CTA Principal JOUER */}
+              <Animated.View style={{ transform: [{ scale: isPlaying ? 1 : pulseAnim }] }}>
+                <FlandersButton
+                  label={isPlaying ? 'DÉPART EN COURS...' : 'LANCER UNE COURSE  →'}
+                  onPress={handlePressPlay}
+                  disabled={isPlaying}
+                  bgColor={COLORS.yellow}
+                  style={styles.playCta}
+                  textStyle={styles.playCtaText}
+                />
+              </Animated.View>
+
+              {/* Palette des 4 étapes */}
+              <View style={styles.disciplineStrip}>
+                {STAGES_LIST.map((st) => (
+                  <View key={st.id} style={[styles.disciplineChip, { backgroundColor: st.color }]}>
+                    <Text
+                      style={[styles.disciplineChipText, { color: getInkForColor(st.color) }]}
+                      numberOfLines={1}
+                    >
+                      {st.category}
+                    </Text>
+                  </View>
+                ))}
+              </View>
             </View>
           </View>
         </View>
@@ -294,6 +331,7 @@ export default function HomeScreen({ navigation }) {
               <TouchableOpacity
                 style={styles.discardBtn}
                 onPress={handleDiscardSavedRace}
+                accessibilityRole="button"
                 accessibilityLabel="Supprimer la course sauvegardée"
               >
                 <Text style={styles.discardBtnText}>✕</Text>
@@ -302,7 +340,47 @@ export default function HomeScreen({ navigation }) {
           </View>
         )}
 
-        <Text style={styles.footerVersion}>L'ÉTAPE • v2.7 • FLANDERS EDITION</Text>
+        {/* BANDEAU INSTALLATION APP NATIVE (PWA Desktop / Android / iOS Safari) */}
+        {Platform.OS === 'web' && !isPlaying && (canInstallNative || showIosInstallHint) && (
+          <View style={[styles.installCard, { width: posterWidth }]}>
+            <View style={styles.installRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.installEyebrow}>MODE APPLICATION NATIVE</Text>
+                <Text style={styles.installText}>
+                  Installe L'Étape sur cet appareil pour jouer en plein écran et hors-ligne.
+                </Text>
+              </View>
+              {canInstallNative ? (
+                <FlandersButton
+                  label="INSTALLER"
+                  onPress={promptInstall}
+                  variant="outline"
+                  bgColor={COLORS.cyan}
+                  style={styles.installBtn}
+                  textStyle={{ fontSize: 11, letterSpacing: 1.2 }}
+                />
+              ) : (
+                <FlandersButton
+                  label={iosGuideExpanded ? 'MASQUER' : 'COMMENT ?'}
+                  onPress={() => setIosGuideExpanded((v) => !v)}
+                  variant="outline"
+                  bgColor={COLORS.cyan}
+                  style={styles.installBtn}
+                  textStyle={{ fontSize: 11, letterSpacing: 1.2 }}
+                />
+              )}
+            </View>
+            {showIosInstallHint && iosGuideExpanded && (
+              <Text style={styles.iosGuideText}>
+                Sur Safari iOS/iPadOS : appuie sur le bouton Partager (□↑) puis choisis « Sur l'écran d'accueil ».
+              </Text>
+            )}
+          </View>
+        )}
+
+        <Text style={styles.footerVersion}>
+          L'ÉTAPE • v2.8 • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
+        </Text>
       </ScrollView>
     </View>
   );
@@ -327,6 +405,10 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     overflow: 'hidden',
     ...SHAPES.cardLg,
+  },
+  posterSplitRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
   },
   posterTopBand: {
     backgroundColor: COLORS.yellow,
@@ -365,16 +447,13 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
+    overflow: 'hidden',
   },
   logoWrapper: {
     width: '100%',
     height: '100%',
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  fullLogo: {
-    width: '100%',
-    height: '100%',
   },
   ghostBike: {
     width: 104,
@@ -389,6 +468,11 @@ const styles = StyleSheet.create({
   posterBody: {
     padding: 20,
     gap: 16,
+  },
+  posterBodyWide: {
+    flex: 1,
+    padding: 28,
+    justifyContent: 'center',
   },
   metaRow: {
     flexDirection: 'row',
@@ -529,11 +613,53 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
   },
+  installCard: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 14,
+    gap: 10,
+    ...SHAPES.tile,
+  },
+  installRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  installEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.cyan,
+    fontSize: 9,
+    letterSpacing: 1,
+    marginBottom: 3,
+  },
+  installText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  installBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+  },
+  iosGuideText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textPrimary,
+    fontSize: 11,
+    lineHeight: 17,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 10,
+    ...SHAPES.badge,
+  },
   footerVersion: {
     fontFamily: FONTS.mono,
     color: COLORS.textMuted,
     fontSize: 10,
     letterSpacing: 2,
     marginTop: 4,
+    textAlign: 'center',
   },
 });

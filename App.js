@@ -5,12 +5,14 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
+import ErrorBoundary from './src/components/ErrorBoundary.js';
 import HomeScreen from './src/screens/HomeScreen.js';
 import PlayersScreen from './src/screens/PlayersScreen.js';
 import StageSelectionScreen from './src/screens/StageSelectionScreen.js';
 import GameScreen from './src/screens/GameScreen.js';
 import PodiumScreen from './src/screens/PodiumScreen.js';
 import { COLORS, injectWebFlandersStyles } from './src/theme/flandersTheme.js';
+import { registerPwaServiceWorker } from './src/utils/pwa.js';
 
 const Stack = createNativeStackNavigator();
 
@@ -31,30 +33,33 @@ injectWebFlandersStyles();
 export default function App() {
   useEffect(() => {
     injectWebFlandersStyles();
+    registerPwaServiceWorker();
   }, []);
 
   return (
-    <SafeAreaProvider>
-      <NavigationContainer theme={FLANDERS_NAV_THEME}>
-        <Stack.Navigator
-          screenOptions={{
-            headerShown: false,
-            contentStyle: { backgroundColor: COLORS.bg },
-          }}
-        >
-          <Stack.Screen name="Home" component={HomeScreen} />
-          <Stack.Screen name="Players" component={PlayersScreen} />
-          <Stack.Screen name="StageSelection" component={StageSelectionScreen} />
-          <Stack.Screen name="Race" component={GameScreen} />
-          <Stack.Screen name="Podium" component={PodiumScreen} />
-        </Stack.Navigator>
-      </NavigationContainer>
-      {Platform.OS === 'web' && (
-        <>
-          <Analytics />
-          <SpeedInsights />
-        </>
-      )}
-    </SafeAreaProvider>
+    <ErrorBoundary>
+      <SafeAreaProvider>
+        <NavigationContainer theme={FLANDERS_NAV_THEME}>
+          <Stack.Navigator
+            screenOptions={{
+              headerShown: false,
+              contentStyle: { backgroundColor: COLORS.bg },
+            }}
+          >
+            <Stack.Screen name="Home" component={HomeScreen} />
+            <Stack.Screen name="Players" component={PlayersScreen} />
+            <Stack.Screen name="StageSelection" component={StageSelectionScreen} />
+            <Stack.Screen name="Race" component={GameScreen} />
+            <Stack.Screen name="Podium" component={PodiumScreen} />
+          </Stack.Navigator>
+        </NavigationContainer>
+        {Platform.OS === 'web' && (
+          <>
+            <Analytics />
+            <SpeedInsights />
+          </>
+        )}
+      </SafeAreaProvider>
+    </ErrorBoundary>
   );
 }

@@ -70,6 +70,63 @@ export function appendCompanionLog(prevLogs = [], entry, maxEntries = MAX_COMPAN
 }
 
 /**
+ * Translates an updated `live_companion_actions` row into UI feedback & cooldown behavior
+ * on the companion phone.
+ */
+export function resolveCompanionActionVerdict(actionRow, playerName = '') {
+  if (!actionRow || typeof actionRow !== 'object') {
+    return {
+      resolved: false,
+      accepted: false,
+      releaseCooldown: false,
+      tone: 'info',
+      text: 'Envoi en cours…',
+    };
+  }
+
+  const note = typeof actionRow.result_note === 'string' ? actionRow.result_note.trim() : '';
+  const namePrefix = playerName ? `${playerName} • ` : '';
+
+  if (actionRow.status === 'applied') {
+    return {
+      resolved: true,
+      accepted: true,
+      releaseCooldown: false,
+      tone: 'success',
+      text: note ? `✓ VALIDÉ • ${namePrefix}${note}` : `✓ VALIDÉ${playerName ? ` (${playerName})` : ''}`,
+    };
+  }
+
+  if (actionRow.status === 'rejected') {
+    return {
+      resolved: true,
+      accepted: false,
+      releaseCooldown: true,
+      tone: 'error',
+      text: `⚠ REFUSÉ : ${note || 'Action refusée par l’hôte.'}`,
+    };
+  }
+
+  return {
+    resolved: false,
+    accepted: false,
+    releaseCooldown: false,
+    tone: 'info',
+    text: 'Envoi en cours…',
+  };
+}
+
+/**
+ * Returns the list of player IDs that were previously claimed by this phone
+ * and are no longer in the latest claims snapshot (e.g. released by the Host).
+ */
+export function findReleasedPlayerIds(prevClaimedIds = [], nextClaimedIds = []) {
+  if (!Array.isArray(prevClaimedIds) || prevClaimedIds.length === 0) return [];
+  const nextSet = new Set(Array.isArray(nextClaimedIds) ? nextClaimedIds : []);
+  return prevClaimedIds.filter((id) => !nextSet.has(id));
+}
+
+/**
  * Validates and applies a single companion phone action onto the live Host race state.
  * Enforces:
  *   - race not paused

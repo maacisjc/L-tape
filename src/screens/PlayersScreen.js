@@ -56,9 +56,7 @@ export default function PlayersScreen({ navigation }) {
   const {
     user: authUser,
     isAdmin: isAuthAdmin,
-    linkedProfile,
     profilesVersion,
-    openAccountModal,
   } = usePlayerAuth();
 
   const [players, setPlayers] = useState([]);
@@ -336,37 +334,6 @@ export default function PlayersScreen({ navigation }) {
       !canUserEditProfile(editingRemoteProfile, authUser?.id, isAuthAdmin)
   );
 
-  const isLinkedProfileInStartlist = useMemo(() => {
-    if (!linkedProfile) return false;
-    return players.some(
-      (p) =>
-        (p.profileId && p.profileId === linkedProfile.id) ||
-        normalizeProfileName(p.name) === normalizeProfileName(linkedProfile.name)
-    );
-  }, [players, linkedProfile]);
-
-  const handleAddLinkedProfile = useCallback(() => {
-    if (!linkedProfile) return;
-    if (isLinkedProfileInStartlist) {
-      showNotice(`${linkedProfile.name} est déjà sur la grille de départ.`);
-      return;
-    }
-    if (players.length >= MAX_PLAYERS) {
-      showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
-      return;
-    }
-    setPlayers((curr) => [
-      ...curr,
-      {
-        id: generateSecureId('p'),
-        profileId: linkedProfile.id,
-        name: linkedProfile.name,
-        photo: linkedProfile.avatar_url || null,
-      },
-    ]);
-    showNotice(`✓ ${linkedProfile.name} ajouté à la grille !`);
-  }, [linkedProfile, isLinkedProfileInStartlist, players.length, showNotice]);
-
   const handleSavePlayer = async () => {
     if (isSavingProfile) return;
     if (isEditingProtectedProfile) {
@@ -599,82 +566,6 @@ export default function PlayersScreen({ navigation }) {
         </View>
       </BroadcastHeader>
 
-      {/* BANDEAU COMPTE COUREUR (OPTIONNEL — GOOGLE / EMAIL OTP / INVITÉ) */}
-      {cloudEnabled && (
-        <View style={styles.accountBannerWrap}>
-          <View
-            style={[
-              styles.accountBanner,
-              linkedProfile
-                ? styles.accountBannerVerified
-                : authUser
-                  ? styles.accountBannerPending
-                  : null,
-            ]}
-          >
-            <TouchableOpacity
-              style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
-              onPress={openAccountModal}
-              activeOpacity={0.8}
-              accessibilityRole="button"
-            >
-              <SectorBadge
-                type={linkedProfile ? 'finish' : 'sprint'}
-                size={22}
-                bgColor={linkedProfile ? COLORS.green : authUser ? COLORS.cyan : COLORS.surfaceElevated}
-                inkColor={linkedProfile || authUser ? COLORS.ink : COLORS.yellow}
-              />
-              <View style={{ flex: 1 }}>
-                <Text
-                  style={[
-                    styles.accountBannerEyebrow,
-                    {
-                      color: linkedProfile
-                        ? COLORS.green
-                        : authUser
-                          ? COLORS.cyan
-                          : COLORS.textSecondary,
-                    },
-                  ]}
-                >
-                  {linkedProfile
-                    ? '✓ PROFIL VÉRIFIÉ'
-                    : authUser
-                      ? 'COMPTE CONNECTÉ'
-                      : 'MODE INVITÉ • COMPTE OPTIONNEL'}
-                </Text>
-                <Text style={styles.accountBannerSub} numberOfLines={1}>
-                  {linkedProfile
-                    ? linkedProfile.name
-                    : authUser
-                      ? 'Lie ou crée ton profil pour le protéger'
-                      : 'Protège ton profil avec Google ou code email'}
-                </Text>
-              </View>
-            </TouchableOpacity>
-            {linkedProfile && !isLinkedProfileInStartlist ? (
-              <TouchableOpacity
-                style={styles.quickAddMeBtn}
-                onPress={handleAddLinkedProfile}
-                accessibilityRole="button"
-              >
-                <Text style={styles.quickAddMeText}>+ M'AJOUTER</Text>
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                style={styles.accountActionPill}
-                onPress={openAccountModal}
-                accessibilityRole="button"
-              >
-                <Text style={styles.accountActionPillText}>
-                  {linkedProfile ? 'GÉRER' : authUser ? 'LIER →' : 'COMPTE'}
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        </View>
-      )}
-
       {/* NOTIFICATION */}
       {feedbackMsg && (
         <View style={styles.noticeWrap}>
@@ -682,31 +573,6 @@ export default function PlayersScreen({ navigation }) {
             <SectorBadge type="bolt" size={20} bgColor={COLORS.orange} />
             <Text style={styles.noticeText}>{feedbackMsg}</Text>
           </View>
-        </View>
-      )}
-
-      {/* BANDEAU ACCÈS RAPIDE PROFILS EXISTANTS (si des profils sont enregistrés dans Supabase) */}
-      {cloudEnabled && savedProfiles.length > 0 && players.length > 0 && (
-        <View style={styles.quickProfilesWrap}>
-          <TouchableOpacity
-            style={styles.quickProfilesBanner}
-            onPress={() => openAddModal('existing')}
-            activeOpacity={0.8}
-            accessibilityRole="button"
-          >
-            <View style={styles.quickProfilesLeft}>
-              <SectorBadge type="sprint" size={22} bgColor={COLORS.cyan} />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.quickProfilesEyebrow}>DÉJÀ INSCRIT DANS L'ÉTAPE ?</Text>
-                <Text style={styles.quickProfilesSub}>
-                  {savedProfiles.length} profil{savedProfiles.length > 1 ? 's' : ''} enregistré
-                  {savedProfiles.length > 1 ? 's' : ''} avec photo prêt
-                  {savedProfiles.length > 1 ? 's' : ''} à reprendre
-                </Text>
-              </View>
-            </View>
-            <Text style={styles.quickProfilesCta}>CHOISIR →</Text>
-          </TouchableOpacity>
         </View>
       )}
 

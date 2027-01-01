@@ -10,6 +10,7 @@ import {
   isValidOtpCode,
   normalizeOtpCode,
   sanitizeOAuthAvatar,
+  buildOAuthRedirectUrl,
 } from './playerAuthLogic';
 import { uploadAvatarFromUri } from './supabaseService';
 
@@ -59,10 +60,12 @@ export async function signInWithGoogleOAuth() {
   }
 
   try {
+    const currentHref = `${window.location.origin}${window.location.pathname || '/'}${window.location.search || ''}`;
+    const redirectTo = buildOAuthRedirectUrl(currentHref) || window.location.origin;
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: window.location.origin,
+        redirectTo,
       },
     });
     if (error) throw error;

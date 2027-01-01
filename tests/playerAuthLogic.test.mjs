@@ -14,6 +14,7 @@ import {
   isValidOtpCode,
   isValidEmail,
   stripOAuthParamsFromUrl,
+  buildOAuthRedirectUrl,
 } from '../src/utils/playerAuthLogic.js';
 
 const USER_A = '11111111-1111-4111-8111-111111111111';
@@ -168,4 +169,27 @@ test('OTP / email helpers and stripOAuthParamsFromUrl work reliably', () => {
     stripOAuthParamsFromUrl('https://letape.vercel.app/scores'),
     'https://letape.vercel.app/scores'
   );
+});
+
+test('buildOAuthRedirectUrl preserves /join/:raceUid?pin=XXXX and strips stale OAuth callback params', () => {
+  assert.equal(
+    buildOAuthRedirectUrl('https://l-tape.vercel.app/join/race_abc123?pin=4821'),
+    'https://l-tape.vercel.app/join/race_abc123?pin=4821'
+  );
+  assert.equal(
+    buildOAuthRedirectUrl(
+      'https://l-tape.vercel.app/join/race_abc123?pin=4821&code=pkce_xyz&state=abc&error=access_denied#frag'
+    ),
+    'https://l-tape.vercel.app/join/race_abc123?pin=4821'
+  );
+  assert.equal(
+    buildOAuthRedirectUrl('https://l-tape.vercel.app/players'),
+    'https://l-tape.vercel.app/players'
+  );
+  assert.equal(
+    buildOAuthRedirectUrl('https://l-tape.vercel.app/?code=stale'),
+    'https://l-tape.vercel.app/'
+  );
+  assert.equal(buildOAuthRedirectUrl('not-a-url'), '');
+  assert.equal(buildOAuthRedirectUrl(''), '');
 });

@@ -136,6 +136,12 @@ test('sanitizeRaceState rejects unknown/prototype stageKeys and clamps tampered 
   assert.equal(clean.ravitoVisited[99], undefined);
   assert.equal(clean.ravitoTriggered[3], true);
   assert.equal(clean.ravitoTriggered[6], undefined);
+  assert.equal(typeof clean.hostToken, 'string');
+  assert.equal(clean.hostToken.length >= 16, true);
+
+  // Preserves an existing valid hostToken across save/restore
+  const withToken = sanitizeRaceState({ ...tampered, hostToken: 'ht_valid_secret_token_12345' }, STAGES);
+  assert.equal(withToken.hostToken, 'ht_valid_secret_token_12345');
 });
 
 test('generateSecureId and secureRandom produce valid values', () => {

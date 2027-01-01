@@ -193,3 +193,19 @@ export function stripOAuthParamsFromUrl(href) {
     return href;
   }
 }
+
+/**
+ * Builds an OAuth PKCE redirectTo URL that preserves origin, pathname, and
+ * non-OAuth query parameters (such as /join/:raceUid?pin=XXXX), while stripping
+ * any stale OAuth callback params (code, state, error, ...).
+ */
+export function buildOAuthRedirectUrl(href) {
+  if (typeof href !== 'string' || !href) return '';
+  try {
+    const cleaned = stripOAuthParamsFromUrl(href);
+    const url = new URL(cleaned);
+    return `${url.origin}${url.pathname}${url.search}`;
+  } catch {
+    return '';
+  }
+}

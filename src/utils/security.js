@@ -301,10 +301,15 @@ export function sanitizeRaceState(rawState, stagesMap) {
   const joinCode = /^\d{4}$/.test(rawPin)
     ? rawPin
     : String(Math.floor(secureRandom() * 10000)).padStart(4, '0');
+  const rawHostToken = typeof rawState.hostToken === 'string'
+    ? rawState.hostToken.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 128)
+    : '';
+  const hostToken = rawHostToken.length >= 16 ? rawHostToken : generateSecureId('ht');
 
   return {
     raceUid,
     joinCode,
+    hostToken,
     stageKey,
     stageLength,
     pifPafDuration: clampInt(rawState.pifPafDuration, 60, 3600, 600),

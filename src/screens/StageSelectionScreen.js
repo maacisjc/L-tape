@@ -73,8 +73,8 @@ const DifficultyBars = ({ difficulty, color }) => {
   );
 };
 
-// Profil détaillé avec repères de ravitos pour la modal
-const StageDetailChart = ({ stage, width, height }) => {
+// Profil détaillé avec repères optionnels de ravitos pour la modal
+const StageDetailChart = ({ stage, width, height, showRavitos = false }) => {
   const heights = stage?.heights || {};
   const data = stage?.data || {};
   const len = Object.keys(heights).length;
@@ -113,21 +113,22 @@ const StageDetailChart = ({ stage, width, height }) => {
       <Line x1={padX} y1={height - padBottom} x2={width - padX} y2={height - padBottom} stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
       <Path d={fill} fill="url(#modalStageGrad)" />
       <Polyline points={line} fill="none" stroke={COLORS.white} strokeWidth="2.5" strokeLinejoin="round" />
-      {coords
-        .filter((c) => c.isRavito)
-        .map((c) => (
-          <Rect
-            key={c.lvl}
-            x={c.x - 3.5}
-            y={c.y - 3.5}
-            width={7}
-            height={7}
-            rx={1}
-            fill={stage.color}
-            stroke={COLORS.bgDeep}
-            strokeWidth="1.5"
-          />
-        ))}
+      {showRavitos &&
+        coords
+          .filter((c) => c.isRavito)
+          .map((c) => (
+            <Rect
+              key={c.lvl}
+              x={c.x - 3.5}
+              y={c.y - 3.5}
+              width={7}
+              height={7}
+              rx={1}
+              fill={stage.color}
+              stroke={COLORS.bgDeep}
+              strokeWidth="1.5"
+            />
+          ))}
       <Rect
         x={last.x - 4.5}
         y={last.y - 4.5}
@@ -169,6 +170,7 @@ export default function StageSelectionScreen({ navigation, route }) {
     () => resolveStagesList(STAGES_LIST, gameSettings, { hideDisabled: true }),
     [gameSettings]
   );
+  const ravitoEnabled = Boolean(gameSettings?.ravito_enabled);
 
   const openInfo = (stage) => {
     setInfoStage(stage);
@@ -336,11 +338,15 @@ export default function StageSelectionScreen({ navigation, route }) {
                       <Text style={styles.statValue}>{duration}</Text>
                       <Text style={styles.statLabel}>ESTIMÉ</Text>
                     </View>
-                    <View style={styles.statDivider} />
-                    <View style={styles.statItem}>
-                      <Text style={styles.statValue}>{String(ravitos).padStart(2, '0')}</Text>
-                      <Text style={styles.statLabel}>RAVITOS</Text>
-                    </View>
+                    {ravitoEnabled && (
+                      <>
+                        <View style={styles.statDivider} />
+                        <View style={styles.statItem}>
+                          <Text style={styles.statValue}>{String(ravitos).padStart(2, '0')}</Text>
+                          <Text style={styles.statLabel}>RAVITOS</Text>
+                        </View>
+                      </>
+                    )}
                   </View>
 
                   <TouchableOpacity
@@ -424,18 +430,23 @@ export default function StageSelectionScreen({ navigation, route }) {
                     </View>
                   </View>
 
-                  <Text style={styles.sectionTitle}>PROFIL ALTIMÉTRIQUE & RAVITOS</Text>
+                  <Text style={styles.sectionTitle}>
+                    {ravitoEnabled ? 'PROFIL ALTIMÉTRIQUE & RAVITOS' : 'PROFIL ALTIMÉTRIQUE'}
+                  </Text>
                   <View style={styles.previewChartContainer}>
                     <StageDetailChart
                       stage={infoStageFull}
                       width={previewWidth}
                       height={previewHeight}
+                      showRavitos={ravitoEnabled}
                     />
                     <View style={styles.chartLegend}>
-                      <View style={styles.legendItem}>
-                        <View style={[styles.legendDot, { backgroundColor: infoStage.color }]} />
-                        <Text style={styles.legendText}>RAVITO</Text>
-                      </View>
+                      {ravitoEnabled && (
+                        <View style={styles.legendItem}>
+                          <View style={[styles.legendDot, { backgroundColor: infoStage.color }]} />
+                          <Text style={styles.legendText}>RAVITO</Text>
+                        </View>
+                      )}
                       <View style={styles.legendItem}>
                         <View style={[styles.legendDot, { backgroundColor: COLORS.red, borderWidth: 1, borderColor: COLORS.white }]} />
                         <Text style={styles.legendText}>PIF PAF FINAL</Text>
@@ -457,13 +468,17 @@ export default function StageSelectionScreen({ navigation, route }) {
                       </Text>
                       <Text style={styles.statLabel}>ESTIMÉ</Text>
                     </View>
-                    <View style={styles.statDivider} />
-                    <View style={styles.statItem}>
-                      <Text style={[styles.statValue, { color: infoStage.color }]}>
-                        {String(getRavitoCount(infoStageFull)).padStart(2, '0')}
-                      </Text>
-                      <Text style={styles.statLabel}>RAVITOS</Text>
-                    </View>
+                    {ravitoEnabled && (
+                      <>
+                        <View style={styles.statDivider} />
+                        <View style={styles.statItem}>
+                          <Text style={[styles.statValue, { color: infoStage.color }]}>
+                            {String(getRavitoCount(infoStageFull)).padStart(2, '0')}
+                          </Text>
+                          <Text style={styles.statLabel}>RAVITOS</Text>
+                        </View>
+                      </>
+                    )}
                   </View>
 
                   <Text style={styles.sectionTitle}>BRIEFING DE L'ÉTAPE</Text>

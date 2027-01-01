@@ -31,6 +31,7 @@ import {
   revivePlayer,
   completePifPafRanking,
   canUndo,
+  getLastUndoLabel,
   undoLastAction,
   areAllSurvivorsAtFinalLevel,
   triggerEarlyPifPafRanking,
@@ -41,6 +42,7 @@ import {
   formatTime,
   formatGlobalTime,
   generateJoinCode,
+  generateHostToken,
 } from '../utils/gameLogic';
 import {
   buildCompanionJoinUrl,
@@ -117,11 +119,16 @@ export default function GameScreen({ route, navigation }) {
     );
     const initialPifPaf = initialGameSettings?.pif_paf_duration || PIF_PAF_DURATION;
     if (restoredRace && restoredRace.stageKey === stageKey && Array.isArray(restoredRace.ps)) {
+      const existingHostToken =
+        typeof restoredRace.hostToken === 'string' && restoredRace.hostToken.trim().length >= 16
+          ? restoredRace.hostToken.trim()
+          : generateHostToken();
       return {
         ...restoredRace,
         joinCode: /^\d{4}$/.test(String(restoredRace.joinCode || ''))
           ? String(restoredRace.joinCode)
           : generateJoinCode(),
+        hostToken: existingHostToken,
       };
     }
     return createInitialRaceState(initP, stageKey, initialStage, undefined, initialPifPaf, {
@@ -209,6 +216,7 @@ export default function GameScreen({ route, navigation }) {
   const raceFinished = isRaceOver(raceState);
   const allEliminated = areAllEliminated(raceState);
   const canUndoRace = canUndo(raceState);
+  const lastUndoLabel = getLastUndoLabel(raceState);
   const allSurvivorsAtFinalLevel = areAllSurvivorsAtFinalLevel(raceState);
 
   // Auto-pause dès qu'une modal est ouverte, l'écran n'est pas focus, ou la course est terminée
@@ -222,10 +230,24 @@ export default function GameScreen({ route, navigation }) {
     showQuitConfirm ||
     raceFinished;
 
+  // Undo autorisé même quand raceFinished === true (avant confirmation vers Podium)
+  const isUndoAllowed =
+    Boolean(currentStage) &&
+    !paused &&
+    isFocused &&
+    ravitoLevel === null &&
+    sprintAlertPlayer === null &&
+    !showPifPafRanking &&
+    !showQuitConfirm;
+
   // Maintien l'écran allumé sur Web (Safari/Chrome mobile, tablette, PC)
   useScreenWakeLock(!isEffectivelyPaused);
 
   const effectivePausedRef = useRef(isEffectivelyPaused);
+  const undoAllowedRef = useRef(isUndoAllowed);
+  useEffect(() => {
+    undoAllowedRef.current = isUndoAllowed;
+  }, [isUndoAllowed]);
   useEffect(() => {
     const wasPaused = effectivePausedRef.current;
     effectivePausedRef.current = isEffectivelyPaused;
@@ -250,7 +272,7 @@ export default function GameScreen({ route, navigation }) {
       publishLiveRaceState({
         raceState: stateSnapshot,
         stageTitle: currentStageRef.current.title,
-        paused: opts.paused ?? pausedRef.current,
+        paused: opts.paused ?? effectivePausedRef.current,
         status: opts.status ?? null,
         activeAnnouncement:
           opts.activeAnnouncement !== undefined
@@ -264,8 +286,10 @@ export default function GameScreen({ route, navigation }) {
   useEffect(() => {
     if (!currentStage) return;
     if (raceFinished) {
-      clearActiveRace();
-      pushLiveSnapshot(raceState, { status: 'finished', paused: false });
+      // Conserve la sauvegarde locale & passe la session en pause tant que le Host n'a pas confirmé vers Podium
+      // (permet un ↶ ANNULER propre sur un DOPÉ ou un clic accidentel avant écriture DB).
+      saveActiveRace(raceState);
+      pushLiveSnapshot(raceState, { paused: true });
       return;
     }
     const now = Date.now();
@@ -278,11 +302,11 @@ export default function GameScreen({ route, navigation }) {
     }
   }, [raceState, raceFinished, currentStage, pushLiveSnapshot]);
 
-  // Publication immédiate au montage et à chaque bascule pause/reprise
+  // Publication immédiate au montage et à chaque bascule pause effective / reprise (incluant modals)
   useEffect(() => {
     if (!currentStage || isRaceOver(raceRef.current)) return;
-    pushLiveSnapshot(raceRef.current, { paused });
-  }, [paused, currentStage, pushLiveSnapshot]);
+    pushLiveSnapshot(raceRef.current, { paused: isEffectivelyPaused });
+  }, [isEffectivelyPaused, currentStage, pushLiveSnapshot]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
@@ -385,12 +409,14 @@ export default function GameScreen({ route, navigation }) {
             break;
           case 'PLAYER_FINISHED':
             saveActiveRace(nextState);
-            navigateToPodium(nextState, 400);
+            if (!ev.isGameOver) {
+              navigateToPodium(nextState, 400);
+            }
             break;
           case 'RACE_OVER':
-            clearActiveRace();
-            pushLiveSnapshot(nextState, { status: 'finished', paused: false });
-            navigateToPodium(nextState, 400);
+            // Aucune redirection automatique : l'overlay "🏁 COURSE TERMINÉE" permet de confirmer ou d'annuler
+            saveActiveRace(nextState);
+            pushLiveSnapshot(nextState, { paused: true });
             break;
           case 'ADMIN_ANNOUNCEMENT':
             if (ev.message) {
@@ -533,14 +559,28 @@ export default function GameScreen({ route, navigation }) {
       if (!action || !action.id || processedCompanionActionIdsRef.current.has(action.id)) return;
       processedCompanionActionIdsRef.current.add(action.id);
 
+      const raceUid = raceRef.current?.raceUid;
+      const hostToken = raceRef.current?.hostToken;
       const stage = currentStageRef.current;
       if (!stage) {
-        await acknowledgeCompanionAction(action.id, 'rejected', 'Étape indisponible');
+        await acknowledgeCompanionAction({
+          actionId: action.id,
+          raceUid,
+          hostToken,
+          status: 'rejected',
+          resultNote: 'Étape indisponible',
+        });
         return;
       }
 
+      // Évite les faux rejets si le joueur a revendiqué son dossard juste avant de cliquer
+      const currentOwner = companionClaimsRef.current[action.player_id];
+      if (!currentOwner || (action.device_id && currentOwner !== action.device_id)) {
+        await refreshCompanionClaims();
+      }
+
       const result = processCompanionAction(raceRef.current, action, stage, {
-        paused: pausedRef.current,
+        paused: effectivePausedRef.current,
         nowMs: Date.now(),
         lastAdvanceByPlayer: lastCompanionAdvanceRef.current,
         claimedByDevice: companionClaimsRef.current,
@@ -555,11 +595,9 @@ export default function GameScreen({ route, navigation }) {
       if (result.accepted && result.state !== raceRef.current) {
         commitState(result.state);
         lastSavedAtRef.current = Date.now();
-        if (!isRaceOver(result.state)) {
-          saveActiveRace(result.state);
-        }
+        saveActiveRace(result.state);
         pushLiveSnapshot(result.state, {
-          status: isRaceOver(result.state) ? 'finished' : null,
+          paused: isRaceOver(result.state) ? true : effectivePausedRef.current,
         });
       }
 
@@ -567,9 +605,15 @@ export default function GameScreen({ route, navigation }) {
         handleEvents(result.events, result.state);
       }
 
-      await acknowledgeCompanionAction(action.id, result.status, result.reason || '');
+      await acknowledgeCompanionAction({
+        actionId: action.id,
+        raceUid,
+        hostToken,
+        status: result.status,
+        resultNote: result.reason || '',
+      });
     },
-    [commitState, handleEvents, pushLiveSnapshot]
+    [commitState, handleEvents, pushLiveSnapshot, refreshCompanionClaims]
   );
 
   useEffect(() => {
@@ -611,9 +655,9 @@ export default function GameScreen({ route, navigation }) {
   const handleReleaseClaim = useCallback(
     async (playerId) => {
       const uid = raceRef.current?.raceUid;
-      const pin = raceRef.current?.joinCode;
-      if (!uid || !playerId) return;
-      const res = await releaseCompanionClaim({ raceUid: uid, playerId, joinCode: pin });
+      const hostToken = raceRef.current?.hostToken;
+      if (!uid || !playerId || !hostToken) return;
+      const res = await releaseCompanionClaim({ raceUid: uid, playerId, hostToken });
       if (res.ok) {
         await refreshCompanionClaims();
       }
@@ -623,9 +667,9 @@ export default function GameScreen({ route, navigation }) {
 
   const handlePenalize = useCallback(
     (id) => {
-      if (effectivePausedRef.current || !currentStage) return;
+      if (!currentStage || isRaceOver(raceRef.current)) return;
       const target = raceRef.current.ps.find((p) => p.id === id);
-      if (!target || target.dnf || target.dope || target.f) return;
+      if (!target || target.dnf || target.dope || target.f || target.lvl <= 1) return;
       const next = penalizePlayerLevel(raceRef.current, stageData, id);
       if (next !== raceRef.current) {
         commitState(next);
@@ -692,14 +736,14 @@ export default function GameScreen({ route, navigation }) {
       if (next !== raceRef.current) {
         commitState(next);
         lastSavedAtRef.current = Date.now();
-        if (!isRaceOver(next)) saveActiveRace(next);
-        pushLiveSnapshot(next, { status: isRaceOver(next) ? 'finished' : null });
+        saveActiveRace(next);
+        pushLiveSnapshot(next, { paused: isRaceOver(next) ? true : effectivePausedRef.current });
       }
       if (events.length > 0) {
         handleEvents(events, next);
       }
     },
-    [currentStage, commitState, handleEvents]
+    [currentStage, commitState, handleEvents, pushLiveSnapshot]
   );
 
   const handleVomi = useCallback(
@@ -709,14 +753,14 @@ export default function GameScreen({ route, navigation }) {
       if (next !== raceRef.current) {
         commitState(next);
         lastSavedAtRef.current = Date.now();
-        if (!isRaceOver(next)) saveActiveRace(next);
-        pushLiveSnapshot(next, { status: isRaceOver(next) ? 'finished' : null });
+        saveActiveRace(next);
+        pushLiveSnapshot(next, { paused: isRaceOver(next) ? true : effectivePausedRef.current });
       }
       if (events.length > 0) {
         handleEvents(events, next);
       }
     },
-    [currentStage, commitState, handleEvents]
+    [currentStage, commitState, handleEvents, pushLiveSnapshot]
   );
 
   const handleRevive = useCallback(
@@ -730,15 +774,20 @@ export default function GameScreen({ route, navigation }) {
         pushLiveSnapshot(next);
       }
     },
-    [currentStage, commitState]
+    [currentStage, commitState, pushLiveSnapshot]
   );
 
   const handleUndo = useCallback(() => {
-    if (effectivePausedRef.current || !canUndo(raceRef.current)) return;
+    if (!undoAllowedRef.current || !canUndo(raceRef.current)) return;
     if (navTimeoutRef.current) {
       clearTimeout(navTimeoutRef.current);
       navTimeoutRef.current = null;
     }
+    if (penaltyTimeoutRef.current) {
+      clearTimeout(penaltyTimeoutRef.current);
+      penaltyTimeoutRef.current = null;
+    }
+    setPenaltyToast(null);
     const prev = undoLastAction(raceRef.current);
     if (prev !== raceRef.current) {
       commitState(prev);
@@ -753,9 +802,25 @@ export default function GameScreen({ route, navigation }) {
       });
       lastSavedAtRef.current = Date.now();
       saveActiveRace(prev);
-      pushLiveSnapshot(prev);
+      pushLiveSnapshot(prev, { paused: isRaceOver(prev) ? true : pausedRef.current });
     }
   }, [commitState, pushLiveSnapshot]);
+
+  const handleConfirmFinishAndPodium = useCallback(() => {
+    const snapshot = raceRef.current;
+    if (!snapshot) return;
+    clearActiveRace();
+    pushLiveSnapshot(snapshot, { status: 'finished', paused: false });
+    navigateToPodium(snapshot, 0);
+  }, [navigateToPodium, pushLiveSnapshot]);
+
+  const handleOpenQrModal = useCallback(() => {
+    if (raceRef.current?.globalTimer === 0 && !isRaceOver(raceRef.current)) {
+      setPaused(true);
+    }
+    refreshCompanionClaims();
+    setShowQrModal(true);
+  }, [refreshCompanionClaims]);
 
   const handleOpenPifPafModal = useCallback(() => {
     setPifPafRanking([]);
@@ -784,15 +849,9 @@ export default function GameScreen({ route, navigation }) {
     commitState(next);
     setShowPifPafRanking(false);
     setPifPafRanking([]);
-    if (over) {
-      clearActiveRace();
-      pushLiveSnapshot(next, { status: 'finished', paused: false });
-      navigateToPodium(next, 400);
-    } else {
-      saveActiveRace(next);
-      pushLiveSnapshot(next);
-    }
-  }, [currentStage, pifPafRanking, commitState, navigateToPodium, pushLiveSnapshot]);
+    saveActiveRace(next);
+    pushLiveSnapshot(next, { paused: over ? true : pausedRef.current });
+  }, [currentStage, pifPafRanking, commitState, pushLiveSnapshot]);
 
   const handleSaveAndQuit = async () => {
     await saveActiveRace(raceRef.current);
@@ -1043,7 +1102,10 @@ export default function GameScreen({ route, navigation }) {
   const bannerHeight =
     ((spr && st > 0) || pifPafPendingRanking || allEliminated ? 44 : 0) +
     (allSurvivorsAtFinalLevel ? 44 : 0) +
-    (punctureNotice ? 40 : 0);
+    (punctureNotice ? 40 : 0) +
+    (adminAnnouncement?.message ? 42 : 0) +
+    (penaltyToast ? 42 : 0) +
+    (companionLogs.length > 0 ? (companionLogExpanded ? 132 : 34) : 0);
   const availableGridHeight = Math.max(180, SH - headerAreaHeight - bannerHeight - insets.bottom);
   const rows = Math.max(1, Math.ceil(ps.length / numColumns));
   const idealCardHeight = Math.floor(availableGridHeight / rows) - 10;
@@ -1211,33 +1273,18 @@ export default function GameScreen({ route, navigation }) {
             )}
           </View>
 
-          {/* Ligne du bas : vomi + pénalité -1 + badge niveau + bières */}
+          {/* Ligne du bas : vomi + badge niveau + bières */}
           <View style={s.bottomRow}>
-            <View style={s.bottomLeftActions}>
-              <TouchableOpacity
-                style={[s.vomiMini, (item.dnf || item.dope || isValidatedFinish) && { opacity: 0.25 }]}
-                onPress={() => handleVomi(item.id)}
-                disabled={isEffectivelyPaused || item.dnf || item.dope || isValidatedFinish}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 4 }}
-              >
-                <Text style={{ fontSize: compact ? 14 : 16 }}>🤮</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  s.penaltyBtn,
-                  (isEffectivelyPaused || item.dnf || item.dope || item.f || item.lvl <= 1) && {
-                    opacity: 0.28,
-                  },
-                ]}
-                onPress={() => handlePenalize(item.id)}
-                disabled={isEffectivelyPaused || item.dnf || item.dope || item.f || item.lvl <= 1}
-                hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
-                accessibilityRole="button"
-                accessibilityLabel={`Pénalité arbitre moins 1 niveau sur ${item.name}`}
-              >
-                <Text style={s.penaltyBtnText}>-1</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity
+              style={[s.vomiMini, (item.dnf || item.dope || isValidatedFinish) && { opacity: 0.25 }]}
+              onPress={() => handleVomi(item.id)}
+              disabled={isEffectivelyPaused || item.dnf || item.dope || isValidatedFinish}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              accessibilityRole="button"
+              accessibilityLabel={`Pénalité vomi sur ${item.name}`}
+            >
+              <Text style={{ fontSize: compact ? 14 : 16 }}>🤮</Text>
+            </TouchableOpacity>
             <View style={s.bottomInfo}>
               <Text style={[s.lvlBadge, { backgroundColor: accent, color: badgeInk }]}>
                 {item.dnf
@@ -1301,37 +1348,46 @@ export default function GameScreen({ route, navigation }) {
             </View>
 
             <View style={s.headerRight}>
-              {isSupabaseConfigured() && (
-                <TouchableOpacity
-                  style={[
-                    s.qrHeaderBtn,
-                    companionClaims.length > 0 && { borderColor: COLORS.cyan },
-                  ]}
-                  onPress={() => {
-                    refreshCompanionClaims();
-                    setShowQrModal(true);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Ouvrir le QR code pour rejoindre la course"
-                >
-                  <Text style={s.qrHeaderBtnText}>
-                    {compactHeader
+              <TouchableOpacity
+                style={[
+                  s.qrHeaderBtn,
+                  companionClaims.length > 0 && { borderColor: COLORS.cyan },
+                ]}
+                onPress={handleOpenQrModal}
+                accessibilityRole="button"
+                accessibilityLabel="Ouvrir le panneau Compagnons et Arbitre"
+              >
+                <Text style={s.qrHeaderBtnText}>
+                  {isSupabaseConfigured()
+                    ? compactHeader
                       ? `📱 QR${companionClaims.length > 0 ? ` (${companionClaims.length})` : ''}`
-                      : `📱 REJOINDRE (QR)${companionClaims.length > 0 ? ` • ${companionClaims.length}` : ''}`}
-                  </Text>
-                </TouchableOpacity>
-              )}
+                      : `📱 QR / ARBITRE${companionClaims.length > 0 ? ` • ${companionClaims.length}` : ''}`
+                    : compactHeader
+                      ? '⚖️'
+                      : '⚖️ ARBITRE'}
+                </Text>
+              </TouchableOpacity>
               <TouchableOpacity
                 style={[
                   s.undoBtn,
-                  (!canUndoRace || isEffectivelyPaused) && s.undoBtnDisabled,
+                  (!canUndoRace || !isUndoAllowed) && s.undoBtnDisabled,
                 ]}
                 onPress={handleUndo}
-                disabled={!canUndoRace || isEffectivelyPaused}
+                disabled={!canUndoRace || !isUndoAllowed}
                 accessibilityRole="button"
-                accessibilityLabel="Annuler la dernière action"
+                accessibilityLabel={
+                  lastUndoLabel
+                    ? `Annuler la dernière action : ${lastUndoLabel}`
+                    : 'Annuler la dernière action'
+                }
               >
-                <Text style={s.undoBtnText}>{compactHeader ? '↶' : '↶ ANNULER'}</Text>
+                <Text style={s.undoBtnText} numberOfLines={1}>
+                  {compactHeader
+                    ? '↶'
+                    : lastUndoLabel
+                      ? `↶ ANNULER (${lastUndoLabel})`
+                      : '↶ ANNULER'}
+                </Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[s.iconSquareBtn, paused && { borderColor: COLORS.yellow, backgroundColor: COLORS.yellow }]}
@@ -1384,20 +1440,21 @@ export default function GameScreen({ route, navigation }) {
                 strokeLinejoin="round"
               />
 
-              {/* Repères Ravito */}
-              {ravitoCoords.map((c) => (
-                <Rect
-                  key={c.lvl}
-                  x={c.x - 3}
-                  y={c.y - 3}
-                  width={6}
-                  height={6}
-                  rx={1}
-                  fill={currentStage.color}
-                  stroke={COLORS.bgDeep}
-                  strokeWidth="1.2"
-                />
-              ))}
+              {/* Repères Ravito (masqués quand ravito_enabled === false) */}
+              {raceState.ravitoEnabled &&
+                ravitoCoords.map((c) => (
+                  <Rect
+                    key={c.lvl}
+                    x={c.x - 3}
+                    y={c.y - 3}
+                    width={6}
+                    height={6}
+                    rx={1}
+                    fill={currentStage.color}
+                    stroke={COLORS.bgDeep}
+                    strokeWidth="1.2"
+                  />
+                ))}
 
               {/* Repère arrivée Pif Paf */}
               {finishCoord && (
@@ -1703,8 +1760,48 @@ export default function GameScreen({ route, navigation }) {
         />
       </View>
 
+      {/* OVERLAY FIN DE COURSE CONTRÔLÉE (PERMET ↶ ANNULER AVANT ENREGISTREMENT DB) */}
+      {raceFinished && !showQuitConfirm && (
+        <View style={s.pauseOverlay}>
+          <View style={[s.modalShell, { borderColor: COLORS.yellow }]}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.yellow }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.ink }]}>🏁 COURSE TERMINÉE</Text>
+              <SectorBadge type="finish" size={22} bgColor={COLORS.ink} inkColor={COLORS.yellow} />
+            </View>
+            <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
+            <View style={s.modalInner}>
+              <Text style={s.mT}>🏁 COURSE TERMINÉE</Text>
+              <Text style={s.mSub}>
+                {ranking[0]
+                  ? `Vainqueur : ${ranking[0].name.toUpperCase()} • ${ranking.length} classé${ranking.length > 1 ? 's' : ''}. Vérifie qu'il n'y a pas d'erreur avant d'enregistrer les scores.`
+                  : "Tous les coureurs ont terminé ou abandonné. Confirme pour afficher le podium et enregistrer les résultats."}
+              </Text>
+              <FlandersButton
+                label="VOIR LE PODIUM & ENREGISTRER  →"
+                onPress={handleConfirmFinishAndPodium}
+                bgColor={COLORS.yellow}
+                style={{ width: '100%', marginBottom: 10 }}
+              />
+              {canUndoRace && (
+                <FlandersButton
+                  label={
+                    lastUndoLabel
+                      ? `↶ ANNULER LA DERNIÈRE ACTION (${lastUndoLabel})`
+                      : '↶ ANNULER LA DERNIÈRE ACTION'
+                  }
+                  onPress={handleUndo}
+                  variant="outline"
+                  bgColor={COLORS.cyan}
+                  style={{ width: '100%' }}
+                />
+              )}
+            </View>
+          </View>
+        </View>
+      )}
+
       {/* OVERLAY PAUSE PLEIN ÉCRAN */}
-      {paused && (
+      {paused && !raceFinished && (
         <View style={s.pauseOverlay}>
           <View style={s.modalShell}>
             <View style={[s.modalBanner, { backgroundColor: COLORS.yellow }]}>
@@ -1940,7 +2037,7 @@ export default function GameScreen({ route, navigation }) {
         </View>
       </Modal>
 
-      {/* MODAL QR CODE — REJOINDRE LA COURSE (MODE COMPAGNON) */}
+      {/* MODAL COMPAGNONS (QR CODE) & ARBITRE (-1 LVL) */}
       <Modal
         visible={showQrModal}
         transparent
@@ -1948,82 +2045,113 @@ export default function GameScreen({ route, navigation }) {
         onRequestClose={() => setShowQrModal(false)}
       >
         <View style={s.mBg}>
-          <View style={[s.modalShell, { maxWidth: 440, borderColor: COLORS.cyan }]}>
+          <View style={[s.modalShell, { maxWidth: 460, borderColor: COLORS.cyan }]}>
             <View style={[s.modalBanner, { backgroundColor: COLORS.cyan }]}>
               <Text style={[s.modalBannerText, { color: COLORS.ink }]}>
-                📱 REJOINDRE LA COURSE
+                📱 COMPAGNONS & ARBITRE
               </Text>
               <SectorBadge type="sprint" size={22} bgColor={COLORS.ink} inkColor={COLORS.cyan} />
             </View>
-            <CobbleRibbon color={COLORS.cyan} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={440} />
+            <CobbleRibbon color={COLORS.cyan} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={460} />
             <ScrollView
               contentContainerStyle={[s.modalInner, { gap: 12 }]}
               style={{ maxHeight: Math.max(320, SH - 140) }}
               showsVerticalScrollIndicator={false}
             >
-              <Text style={[s.mSub, { marginBottom: 0 }]}>
-                Scanne ce QR code avec un téléphone pour contrôler 1 ou plusieurs dossards en temps réel.
-              </Text>
+              {isSupabaseConfigured() && (
+                <>
+                  <Text style={[s.mSub, { marginBottom: 0 }]}>
+                    Scanne ce QR code avec un téléphone pour contrôler 1 ou plusieurs dossards en temps réel.
+                    {paused && globalTimer === 0 ? ' Course mise en pause automatiquement avant le départ.' : ''}
+                  </Text>
 
-              <View style={s.qrBox}>
-                <QrCodeSvg value={joinUrl} size={204} />
-              </View>
+                  <View style={s.qrBox}>
+                    <QrCodeSvg value={joinUrl} size={196} />
+                  </View>
 
-              <View style={s.pinCard}>
-                <Text style={s.pinLabel}>CODE PIN D'ACCÈS</Text>
-                <Text style={s.pinValue}>{raceState.joinCode || '----'}</Text>
-              </View>
+                  <View style={s.pinCard}>
+                    <Text style={s.pinLabel}>CODE PIN D'ACCÈS</Text>
+                    <Text style={s.pinValue}>{raceState.joinCode || '----'}</Text>
+                  </View>
 
-              <View style={s.joinUrlBox}>
-                <Text style={s.joinUrlText} numberOfLines={2}>
-                  {joinUrl}
-                </Text>
-                {Platform.OS === 'web' && (
-                  <TouchableOpacity
-                    style={s.copyUrlBtn}
-                    onPress={() => handleCopyJoinUrl(joinUrl)}
-                    accessibilityRole="button"
-                  >
-                    <Text style={s.copyUrlBtnText}>{urlCopied ? '✓ COPIÉ' : 'COPIER'}</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
+                  <View style={s.joinUrlBox}>
+                    <Text style={s.joinUrlText} numberOfLines={2}>
+                      {joinUrl}
+                    </Text>
+                    {Platform.OS === 'web' && (
+                      <TouchableOpacity
+                        style={s.copyUrlBtn}
+                        onPress={() => handleCopyJoinUrl(joinUrl)}
+                        accessibilityRole="button"
+                      >
+                        <Text style={s.copyUrlBtnText}>{urlCopied ? '✓ COPIÉ' : 'COPIER'}</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </>
+              )}
 
-              {/* LISTE DES DOSSARDS REVENDIQUÉS */}
+              {/* LISTE COMPLÈTE DES COUREURS : STATUT COMPAGNON + LIBÉRER + ARBITRE (-1 LVL) */}
               <View style={{ width: '100%', gap: 6 }}>
                 <Text style={s.pifSectionLabel}>
-                  DOSSARDS REVENDIQUÉS ({companionClaims.length}/{ps.length})
+                  COUREURS • COMPAGNONS ({companionClaims.length}/{ps.length}) & ARBITRE
                 </Text>
-                {companionClaims.length === 0 ? (
-                  <View style={s.emptyClaimsBox}>
-                    <Text style={s.emptyClaimsText}>
-                      Aucun téléphone connecté pour le moment.
-                    </Text>
-                  </View>
-                ) : (
-                  companionClaims.map((claim) => {
-                    const rider = ps.find((p) => p.id === claim.player_id);
-                    return (
-                      <View key={`${claim.race_uid}-${claim.player_id}`} style={s.claimItemRow}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={s.claimItemName} numberOfLines={1}>
-                            #{String(rider?.n || '?').padStart(2, '0')} {rider?.name || claim.player_id}
-                          </Text>
-                          <Text style={s.claimItemMeta} numberOfLines={1}>
-                            Appareil {String(claim.device_id || '').slice(-6)}
-                          </Text>
-                        </View>
-                        <TouchableOpacity
-                          style={s.releaseClaimBtn}
-                          onPress={() => handleReleaseClaim(claim.player_id)}
-                          accessibilityRole="button"
-                        >
-                          <Text style={s.releaseClaimBtnText}>LIBÉRER</Text>
-                        </TouchableOpacity>
+                {ps.map((rider) => {
+                  const claim = companionClaims.find((c) => c.player_id === rider.id) || null;
+                  const canPenalizeRider =
+                    !raceFinished && !rider.dnf && !rider.dope && !rider.f && rider.lvl > 1;
+                  const statusLabel = rider.dnf
+                    ? 'DNF'
+                    : rider.dope
+                      ? 'DOPÉ'
+                      : rider.f
+                        ? 'FINI'
+                        : `LVL ${String(rider.lvl).padStart(2, '0')}`;
+                  return (
+                    <View
+                      key={rider.id}
+                      style={[
+                        s.claimItemRow,
+                        !claim && { borderColor: COLORS.border },
+                      ]}
+                    >
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={s.claimItemName} numberOfLines={1}>
+                          #{String(rider.n).padStart(2, '0')} {rider.name}
+                        </Text>
+                        <Text style={s.claimItemMeta} numberOfLines={1}>
+                          {statusLabel}
+                          {claim
+                            ? ` • 📱 Appareil ${String(claim.device_id || '').slice(-6)}`
+                            : ' • Dossard libre'}
+                        </Text>
                       </View>
-                    );
-                  })
-                )}
+                      <View style={s.refereeRowActions}>
+                        <TouchableOpacity
+                          style={[
+                            s.refereePenaltyBtn,
+                            !canPenalizeRider && { opacity: 0.3 },
+                          ]}
+                          onPress={() => handlePenalize(rider.id)}
+                          disabled={!canPenalizeRider}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Pénalité arbitre moins 1 niveau sur ${rider.name}`}
+                        >
+                          <Text style={s.refereePenaltyBtnText}>-1 LVL</Text>
+                        </TouchableOpacity>
+                        {claim && (
+                          <TouchableOpacity
+                            style={s.releaseClaimBtn}
+                            onPress={() => handleReleaseClaim(rider.id)}
+                            accessibilityRole="button"
+                          >
+                            <Text style={s.releaseClaimBtnText}>LIBÉRER</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+                  );
+                })}
               </View>
 
               <FlandersButton
@@ -2136,6 +2264,7 @@ const s = StyleSheet.create({
   undoBtn: {
     height: 34,
     paddingHorizontal: 9,
+    maxWidth: 196,
     backgroundColor: COLORS.surface,
     borderWidth: 1,
     borderColor: COLORS.borderStrong,
@@ -2777,6 +2906,26 @@ const s = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 9,
     marginTop: 1,
+  },
+  refereeRowActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  refereePenaltyBtn: {
+    backgroundColor: '#271408',
+    borderWidth: 1,
+    borderColor: COLORS.orange,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    ...SHAPES.badge,
+  },
+  refereePenaltyBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.orange,
+    fontSize: 9,
+    fontWeight: '900',
   },
   releaseClaimBtn: {
     backgroundColor: COLORS.red,

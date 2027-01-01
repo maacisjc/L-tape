@@ -14,6 +14,7 @@ import {
 import {
   buildRaceResultRows,
   normalizeProfileName,
+  persistRaceIdempotently,
 } from './scoreboardLogic';
 import { canUserEditProfile } from './playerAuthLogic';
 import { saveCachedProfiles, loadCachedProfiles } from './storage';
@@ -380,162 +381,186 @@ export async function saveCompletedRace({
   const safeRaceUid = (raceUid || generateSecureId('race')).slice(0, 80);
 
   try {
-    // 1. Check if this race was already recorded (idempotency)
-    const { data: existingRace, error: checkError } = await supabase
-      .from('races')
-      .select('id')
-      .eq('client_race_uid', safeRaceUid)
-      .maybeSingle();
+    const findExistingRace = async () => {
+      const { data, error } = await supabase
+        .from('races')
+        .select('id')
+        .eq('client_race_uid', safeRaceUid)
+        .maybeSingle();
+      if (error) throw error;
+      return data || null;
+    };
 
-    if (checkError) throw checkError;
-    if (existingRace) {
-      return { saved: true, alreadySaved: true, raceId: existingRace.id, error: null };
-    }
+    const countRaceResults = async (raceId) => {
+      const { count, error } = await supabase
+        .from('race_results')
+        .select('id', { count: 'exact', head: true })
+        .eq('race_id', raceId);
+      if (error) throw error;
+      return count || 0;
+    };
 
-    // 2. Determine active Auth session (optional) to respect verified-profile ownership
-    let currentUserId = null;
-    let isAdmin = false;
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const activeUser = sessionData?.session?.user || null;
-      currentUserId = activeUser?.id || null;
-      isAdmin = activeUser?.app_metadata?.role === 'admin';
-    } catch {
-      // Guest fallback
-    }
-
-    // 3. Load existing profiles to link/match any rider without a profileId
-    const { data: existingProfiles, error: profError } = await supabase
-      .from('profiles')
-      .select('id, name, normalized_name, avatar_url, user_id');
-
-    if (profError) throw profError;
-
-    const byId = new Map((existingProfiles || []).map((p) => [p.id, p]));
-    const byNormName = new Map(
-      (existingProfiles || []).map((p) => [
-        p.normalized_name || normalizeProfileName(p.name),
-        p,
-      ])
-    );
-
-    const resolvedRows = [];
-    const usedProfileIds = new Set();
-
-    for (const row of rows) {
-      let matched = row.profileId ? byId.get(row.profileId) : null;
-      const norm = normalizeProfileName(row.playerName);
-
-      if (!matched && norm) {
-        matched = byNormName.get(norm) || null;
-      }
-
-      if (!matched) {
-        const uploadedUrl = row.photo ? await uploadAvatarFromUri(row.photo, row.playerName) : null;
-        const { data: created, error: createErr } = await supabase
-          .from('profiles')
-          .insert({
-            name: row.playerName,
-            avatar_url: uploadedUrl,
-          })
-          .select('id, name, normalized_name, avatar_url, user_id')
-          .single();
-
-        if (!createErr && created) {
-          matched = created;
-          byId.set(created.id, created);
-          byNormName.set(created.normalized_name || norm, created);
-        } else if (createErr?.code === '23505') {
-          const { data: refetched } = await supabase
-            .from('profiles')
-            .select('id, name, normalized_name, avatar_url, user_id')
-            .eq('normalized_name', norm)
-            .maybeSingle();
-          if (refetched) {
-            matched = refetched;
-            byId.set(refetched.id, refetched);
-            byNormName.set(refetched.normalized_name || norm, refetched);
+    const resolveResultRows = async () => {
+      // Determine active Auth session (optional) to respect verified-profile ownership
+      let currentUserId = null;
+      let isAdmin = false;
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const activeUser = sessionData?.session?.user || null;
+        currentUserId = activeUser?.id || null;
+        if (activeUser) {
+          isAdmin = activeUser.app_metadata?.role === 'admin';
+          if (!isAdmin) {
+            const { data: adminRow } = await supabase
+              .from('admin_users')
+              .select('user_id')
+              .eq('user_id', activeUser.id)
+              .maybeSingle();
+            isAdmin = Boolean(adminRow?.user_id);
           }
         }
-      } else if (
-        !matched.avatar_url &&
-        row.photo &&
-        canUserEditProfile(matched, currentUserId, isAdmin)
-      ) {
-        const uploadedUrl = await uploadAvatarFromUri(row.photo, row.playerName);
-        if (uploadedUrl) {
-          const { data: updated } = await supabase
-            .from('profiles')
-            .update({ avatar_url: uploadedUrl })
-            .eq('id', matched.id)
-            .select('id, name, normalized_name, avatar_url, user_id')
-            .maybeSingle();
-          if (updated) matched = updated;
+      } catch {
+        // Guest fallback
+      }
+
+      // Load existing profiles to link/match any rider without a profileId
+      const { data: existingProfiles, error: profError } = await supabase
+        .from('profiles')
+        .select('id, name, normalized_name, avatar_url, user_id');
+
+      if (profError) throw profError;
+
+      const byId = new Map((existingProfiles || []).map((p) => [p.id, p]));
+      const byNormName = new Map(
+        (existingProfiles || []).map((p) => [
+          p.normalized_name || normalizeProfileName(p.name),
+          p,
+        ])
+      );
+
+      const resolvedRows = [];
+      const usedProfileIds = new Set();
+
+      for (const row of rows) {
+        let matched = row.profileId ? byId.get(row.profileId) : null;
+        const norm = normalizeProfileName(row.playerName);
+
+        if (!matched && norm) {
+          matched = byNormName.get(norm) || null;
         }
+
+        if (!matched) {
+          const uploadedUrl = row.photo ? await uploadAvatarFromUri(row.photo, row.playerName) : null;
+          const { data: created, error: createErr } = await supabase
+            .from('profiles')
+            .insert({
+              name: row.playerName,
+              avatar_url: uploadedUrl,
+            })
+            .select('id, name, normalized_name, avatar_url, user_id')
+            .single();
+
+          if (!createErr && created) {
+            matched = created;
+            byId.set(created.id, created);
+            byNormName.set(created.normalized_name || norm, created);
+          } else if (createErr?.code === '23505') {
+            const { data: refetched } = await supabase
+              .from('profiles')
+              .select('id, name, normalized_name, avatar_url, user_id')
+              .eq('normalized_name', norm)
+              .maybeSingle();
+            if (refetched) {
+              matched = refetched;
+              byId.set(refetched.id, refetched);
+              byNormName.set(refetched.normalized_name || norm, refetched);
+            }
+          }
+        } else if (
+          !matched.avatar_url &&
+          row.photo &&
+          canUserEditProfile(matched, currentUserId, isAdmin)
+        ) {
+          const uploadedUrl = await uploadAvatarFromUri(row.photo, row.playerName);
+          if (uploadedUrl) {
+            const { data: updated } = await supabase
+              .from('profiles')
+              .update({ avatar_url: uploadedUrl })
+              .eq('id', matched.id)
+              .select('id, name, normalized_name, avatar_url, user_id')
+              .maybeSingle();
+            if (updated) matched = updated;
+          }
+        }
+
+        // Avoid unique (race_id, profile_id) collision if two players somehow resolved to the same profile
+        let finalProfileId = matched?.id ?? null;
+        if (finalProfileId !== null && usedProfileIds.has(finalProfileId)) {
+          finalProfileId = null;
+        }
+        if (finalProfileId !== null) {
+          usedProfileIds.add(finalProfileId);
+        }
+
+        const safeAvatar =
+          sanitizePhotoUri(matched?.avatar_url) ||
+          (isSupabaseAvatarUrl(row.photo) ? row.photo : null);
+
+        resolvedRows.push({
+          profile_id: finalProfileId,
+          player_name: row.playerName,
+          avatar_url: safeAvatar,
+          rank: row.rank,
+          status: row.status,
+          level_reached: row.levelReached,
+          points: row.points,
+        });
       }
 
-      // Avoid unique (race_id, profile_id) collision if two players somehow resolved to the same profile
-      let finalProfileId = matched?.id ?? null;
-      if (finalProfileId !== null && usedProfileIds.has(finalProfileId)) {
-        finalProfileId = null;
-      }
-      if (finalProfileId !== null) {
-        usedProfileIds.add(finalProfileId);
-      }
-
-      const safeAvatar =
-        sanitizePhotoUri(matched?.avatar_url) ||
-        (isSupabaseAvatarUrl(row.photo) ? row.photo : null);
-
-      resolvedRows.push({
-        profile_id: finalProfileId,
-        player_name: row.playerName,
-        avatar_url: safeAvatar,
-        rank: row.rank,
-        status: row.status,
-        level_reached: row.levelReached,
-        points: row.points,
-      });
-    }
-
-    // 3. Insert race record
-    const { data: raceRow, error: raceError } = await supabase
-      .from('races')
-      .insert({
-        client_race_uid: safeRaceUid,
-        stage_id: stageId,
-        stage_title: (stageTitle || stageId || "L'ÉTAPE").slice(0, 60),
-        duration_seconds: Math.max(0, Math.min(604800, Math.floor(Number(durationSeconds) || 0))),
-        player_count: Math.max(1, Math.min(14, resolvedRows.length)),
-      })
-      .select('id')
-      .single();
-
-    if (raceError) {
-      if (raceError.code === '23505') {
-        return { saved: true, alreadySaved: true, raceId: null, error: null };
-      }
-      throw raceError;
-    }
-
-    // 4. Insert all race results
-    const resultsToInsert = resolvedRows.map((r) => ({
-      ...r,
-      race_id: raceRow.id,
-    }));
-
-    const { error: resultsError } = await supabase
-      .from('race_results')
-      .insert(resultsToInsert);
-
-    if (resultsError) throw resultsError;
-
-    return {
-      saved: true,
-      alreadySaved: false,
-      raceId: raceRow.id,
-      error: null,
+      return resolvedRows;
     };
+
+    const insertRace = async (resolvedRows) => {
+      const { data: raceRow, error: raceError } = await supabase
+        .from('races')
+        .insert({
+          client_race_uid: safeRaceUid,
+          stage_id: stageId,
+          stage_title: (stageTitle || stageId || "L'ÉTAPE").slice(0, 60),
+          duration_seconds: Math.max(0, Math.min(604800, Math.floor(Number(durationSeconds) || 0))),
+          player_count: Math.max(1, Math.min(14, resolvedRows.length)),
+        })
+        .select('id')
+        .single();
+
+      if (raceError) {
+        if (raceError.code === '23505') {
+          return { duplicate: true, raceId: null };
+        }
+        throw raceError;
+      }
+
+      return { duplicate: false, raceId: raceRow.id };
+    };
+
+    const insertRaceResults = async (raceId, resolvedRows) => {
+      const resultsToInsert = resolvedRows.map((r) => ({
+        ...r,
+        race_id: raceId,
+      }));
+      const { error: resultsError } = await supabase
+        .from('race_results')
+        .insert(resultsToInsert);
+      if (resultsError) throw resultsError;
+    };
+
+    return await persistRaceIdempotently({
+      findExistingRace,
+      countRaceResults,
+      resolveResultRows,
+      insertRace,
+      insertRaceResults,
+    });
   } catch (err) {
     console.warn('saveCompletedRace failed:', err);
     return {

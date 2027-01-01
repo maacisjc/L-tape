@@ -4,6 +4,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   supabase,
+  supabaseAdmin,
   AVATARS_BUCKET,
   AVATARS_PUBLIC_PREFIX,
   isSupabaseConfigured,
@@ -32,10 +33,10 @@ const CACHED_SETTINGS_KEY = '@letapegame:game_settings:v1';
 // ============================================================================
 
 async function verifyIsAdminUser(user) {
-  if (!user || !supabase) return false;
+  if (!user || !supabaseAdmin) return false;
   if (user.app_metadata?.role === 'admin') return true;
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('admin_users')
       .select('user_id, label')
       .eq('user_id', user.id)
@@ -48,11 +49,11 @@ async function verifyIsAdminUser(user) {
 }
 
 export async function getAdminSession() {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { session: null, user: null, isAdmin: false, error: 'Supabase non configuré.' };
   }
   try {
-    const { data, error } = await supabase.auth.getSession();
+    const { data, error } = await supabaseAdmin.auth.getSession();
     if (error) throw error;
     const session = data?.session || null;
     if (!session?.user) {
@@ -71,7 +72,7 @@ export async function getAdminSession() {
 }
 
 export async function signInAdmin(email, password) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { user: null, isAdmin: false, error: 'Supabase non configuré.' };
   }
   const cleanEmail = (email || '').trim().toLowerCase();
@@ -80,7 +81,7 @@ export async function signInAdmin(email, password) {
   }
 
   try {
-    const { data, error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabaseAdmin.auth.signInWithPassword({
       email: cleanEmail,
       password,
     });
@@ -89,7 +90,7 @@ export async function signInAdmin(email, password) {
     const user = data?.user;
     const isAdmin = await verifyIsAdminUser(user);
     if (!isAdmin) {
-      await supabase.auth.signOut();
+      await supabaseAdmin.auth.signOut();
       return {
         user: null,
         isAdmin: false,
@@ -112,9 +113,9 @@ export async function signInAdmin(email, password) {
 }
 
 export async function signOutAdmin() {
-  if (!supabase) return;
+  if (!supabaseAdmin) return;
   try {
-    await supabase.auth.signOut();
+    await supabaseAdmin.auth.signOut();
   } catch (err) {
     console.warn('signOutAdmin failed:', err);
   }
@@ -125,12 +126,12 @@ export async function signOutAdmin() {
 // ============================================================================
 
 export async function logAdminAction(action, targetType, targetId = null, details = {}) {
-  if (!isSupabaseConfigured() || !supabase) return;
+  if (!isSupabaseConfigured() || !supabaseAdmin) return;
   try {
-    const { data } = await supabase.auth.getUser();
+    const { data } = await supabaseAdmin.auth.getUser();
     const user = data?.user || null;
     if (!user) return;
-    await supabase.from('admin_audit_logs').insert({
+    await supabaseAdmin.from('admin_audit_logs').insert({
       actor_id: user.id,
       actor_email: (user.email || '').slice(0, 120) || null,
       action: String(action || 'action').slice(0, 80),
@@ -144,11 +145,11 @@ export async function logAdminAction(action, targetType, targetId = null, detail
 }
 
 export async function fetchAdminAuditLogs(limit = 80) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { logs: [], error: 'Supabase non configuré.' };
   }
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('admin_audit_logs')
       .select('id, actor_email, action, target_type, target_id, details, created_at')
       .order('created_at', { ascending: false })
@@ -222,7 +223,7 @@ export function subscribeGameSettings(onUpdate) {
 }
 
 export async function adminUpdateGameSettings(nextSettings) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { settings: null, error: 'Supabase non configuré.' };
   }
   try {
@@ -231,8 +232,8 @@ export async function adminUpdateGameSettings(nextSettings) {
       ...clean.stage_overrides,
       _flags: { ravito_enabled: clean.ravito_enabled },
     };
-    const { data: userData } = await supabase.auth.getUser();
-    const { data, error } = await supabase
+    const { data: userData } = await supabaseAdmin.auth.getUser();
+    const { data, error } = await supabaseAdmin
       .from('game_settings')
       .update({
         points_by_rank: clean.points_by_rank,
@@ -269,11 +270,11 @@ export async function adminUpdateGameSettings(nextSettings) {
 }
 
 export async function adminRecalculateAllPoints(pointsByRank) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { updatedCount: 0, error: 'Supabase non configuré.' };
   }
   try {
-    const { data: results, error } = await supabase
+    const { data: results, error } = await supabaseAdmin
       .from('race_results')
       .select('id, status, rank, points');
     if (error) throw error;
@@ -282,7 +283,7 @@ export async function adminRecalculateAllPoints(pointsByRank) {
     for (const row of results || []) {
       const nextPts = computeResultPoints({ status: row.status, rank: row.rank }, pointsByRank);
       if (nextPts !== row.points) {
-        const { error: upErr } = await supabase
+        const { error: upErr } = await supabaseAdmin
           .from('race_results')
           .update({ points: nextPts })
           .eq('id', row.id);
@@ -314,7 +315,6 @@ function serializeCompactLiveState(raceState) {
 
   return {
     raceUid: raceState.raceUid,
-    joinCode: /^\d{4}$/.test(String(raceState.joinCode || '')) ? String(raceState.joinCode) : null,
     stageKey: raceState.stageKey,
     stageLength: raceState.stageLength,
     pifPafDuration: raceState.pifPafDuration || 600,
@@ -365,21 +365,27 @@ export async function publishLiveRaceState({
   const safeJoinCode = /^\d{4}$/.test(String(raceState.joinCode || ''))
     ? String(raceState.joinCode)
     : null;
+  const rawHostToken = typeof raceState.hostToken === 'string' ? raceState.hostToken.trim() : '';
+  const safeHostToken =
+    rawHostToken.length >= 16 && rawHostToken.length <= 128 && !rawHostToken.startsWith('sha256:')
+      ? rawHostToken
+      : null;
   try {
-    const { error } = await supabase.from('live_races').upsert(
-      {
-        race_uid: String(raceState.raceUid).slice(0, 80),
-        join_code: safeJoinCode,
-        stage_id: raceState.stageKey,
-        stage_title: (stageTitle || raceState.stageKey || "L'ÉTAPE").slice(0, 60),
-        status: effectiveStatus,
-        global_timer: Math.max(0, Math.min(604800, Math.floor(Number(raceState.globalTimer) || 0))),
-        player_count: Math.max(1, Math.min(14, (raceState.ps || []).length || 1)),
-        state_json: serializeCompactLiveState(raceState),
-        active_announcement: activeAnnouncement ? String(activeAnnouncement).slice(0, 240) : null,
-      },
-      { onConflict: 'race_uid' }
-    );
+    const payload = {
+      race_uid: String(raceState.raceUid).slice(0, 80),
+      join_code: safeJoinCode,
+      stage_id: raceState.stageKey,
+      stage_title: (stageTitle || raceState.stageKey || "L'ÉTAPE").slice(0, 60),
+      status: effectiveStatus,
+      global_timer: Math.max(0, Math.min(604800, Math.floor(Number(raceState.globalTimer) || 0))),
+      player_count: Math.max(1, Math.min(14, (raceState.ps || []).length || 1)),
+      state_json: serializeCompactLiveState(raceState),
+      active_announcement: activeAnnouncement ? String(activeAnnouncement).slice(0, 240) : null,
+      ...(safeHostToken ? { host_token: safeHostToken } : {}),
+    };
+    const { error } = await supabase.from('live_races').upsert(payload, {
+      onConflict: 'race_uid',
+    });
     if (error) {
       console.warn('publishLiveRaceState error:', error.message);
       return { ok: false, error: error.message };
@@ -463,17 +469,19 @@ export function subscribeToRaceCommands(raceUid, onCommand) {
 }
 
 export async function fetchLiveRaces() {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { liveRaces: [], commandsByRace: {}, error: 'Supabase non configuré.' };
   }
   try {
     const [racesRes, cmdsRes] = await Promise.all([
-      supabase
+      supabaseAdmin
         .from('live_races')
-        .select('*')
+        .select(
+          'race_uid, join_code, stage_id, stage_title, status, global_timer, player_count, state_json, active_announcement, started_at, updated_at'
+        )
         .order('updated_at', { ascending: false })
         .limit(40),
-      supabase
+      supabaseAdmin
         .from('live_race_commands')
         .select('id, race_uid, command_type, payload, status, result_note, created_at, applied_at')
         .order('id', { ascending: false })
@@ -503,8 +511,8 @@ export async function fetchLiveRaces() {
 }
 
 export function subscribeLiveRaces(onRefresh) {
-  if (!isSupabaseConfigured() || !supabase) return () => {};
-  const channel = supabase
+  if (!isSupabaseConfigured() || !supabaseAdmin) return () => {};
+  const channel = supabaseAdmin
     .channel(`admin_live_monitor_${Math.random().toString(36).slice(2, 7)}`)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'live_races' }, () => {
       onRefresh?.();
@@ -515,17 +523,17 @@ export function subscribeLiveRaces(onRefresh) {
     .subscribe();
 
   return () => {
-    supabase.removeChannel(channel);
+    supabaseAdmin.removeChannel(channel);
   };
 }
 
 export async function sendLiveRaceCommand(raceUid, commandType, payload = {}) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { command: null, error: 'Supabase non configuré.' };
   }
   try {
-    const { data: userData } = await supabase.auth.getUser();
-    const { data, error } = await supabase
+    const { data: userData } = await supabaseAdmin.auth.getUser();
+    const { data, error } = await supabaseAdmin
       .from('live_race_commands')
       .insert({
         race_uid: raceUid,
@@ -545,11 +553,11 @@ export async function sendLiveRaceCommand(raceUid, commandType, payload = {}) {
 }
 
 export async function adminDeleteLiveRace(raceUid) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   try {
-    const { error } = await supabase.from('live_races').delete().eq('race_uid', raceUid);
+    const { error } = await supabaseAdmin.from('live_races').delete().eq('race_uid', raceUid);
     if (error) throw error;
     await logAdminAction('delete_live_race', 'live_race', raceUid, {});
     return { ok: true, error: null };
@@ -563,7 +571,7 @@ export async function adminDeleteLiveRace(raceUid) {
 // ============================================================================
 
 export async function adminUpdateRace(raceId, { stage_id, stage_title, duration_seconds, completed_at }) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   try {
@@ -575,7 +583,7 @@ export async function adminUpdateRace(raceId, { stage_id, stage_title, duration_
     }
     if (completed_at) patch.completed_at = completed_at;
 
-    const { error } = await supabase.from('races').update(patch).eq('id', raceId);
+    const { error } = await supabaseAdmin.from('races').update(patch).eq('id', raceId);
     if (error) throw error;
 
     await logAdminAction('update_race', 'race', String(raceId), patch);
@@ -586,11 +594,11 @@ export async function adminUpdateRace(raceId, { stage_id, stage_title, duration_
 }
 
 export async function adminDeleteRace(raceId, meta = {}) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   try {
-    const { error } = await supabase.from('races').delete().eq('id', raceId);
+    const { error } = await supabaseAdmin.from('races').delete().eq('id', raceId);
     if (error) throw error;
     await logAdminAction('delete_race', 'race', String(raceId), meta);
     return { ok: true, error: null };
@@ -600,7 +608,7 @@ export async function adminDeleteRace(raceId, meta = {}) {
 }
 
 export async function adminUpdateRaceResult(resultId, patch) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   try {
@@ -631,7 +639,7 @@ export async function adminUpdateRaceResult(resultId, patch) {
       cleanPatch.points = Math.max(0, Math.min(100, Math.floor(Number(patch.points) || 0)));
     }
 
-    const { error } = await supabase.from('race_results').update(cleanPatch).eq('id', resultId);
+    const { error } = await supabaseAdmin.from('race_results').update(cleanPatch).eq('id', resultId);
     if (error) throw error;
 
     await logAdminAction('update_race_result', 'race_result', String(resultId), cleanPatch);
@@ -642,21 +650,21 @@ export async function adminUpdateRaceResult(resultId, patch) {
 }
 
 export async function adminDeleteRaceResult(resultId, raceId) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   try {
-    const { error } = await supabase.from('race_results').delete().eq('id', resultId);
+    const { error } = await supabaseAdmin.from('race_results').delete().eq('id', resultId);
     if (error) throw error;
 
     // Update parent race player_count if rows remain
     if (raceId) {
-      const { count } = await supabase
+      const { count } = await supabaseAdmin
         .from('race_results')
         .select('id', { count: 'exact', head: true })
         .eq('race_id', raceId);
       if (count && count >= 1) {
-        await supabase.from('races').update({ player_count: Math.min(14, count) }).eq('id', raceId);
+        await supabaseAdmin.from('races').update({ player_count: Math.min(14, count) }).eq('id', raceId);
       }
     }
 
@@ -675,7 +683,7 @@ export async function adminCreateManualRace({
   entries = [],
   pointsByRank = null,
 }) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { raceId: null, error: 'Supabase non configuré.' };
   }
   if (!Array.isArray(entries) || entries.length === 0) {
@@ -684,7 +692,7 @@ export async function adminCreateManualRace({
 
   try {
     const raceUid = generateSecureId('adminrace').slice(0, 80);
-    const { data: raceRow, error: raceErr } = await supabase
+    const { data: raceRow, error: raceErr } = await supabaseAdmin
       .from('races')
       .insert({
         client_race_uid: raceUid,
@@ -732,7 +740,7 @@ export async function adminCreateManualRace({
       };
     });
 
-    const { error: resErr } = await supabase.from('race_results').insert(rows);
+    const { error: resErr } = await supabaseAdmin.from('race_results').insert(rows);
     if (resErr) throw resErr;
 
     await logAdminAction('create_manual_race', 'race', String(raceRow.id), {
@@ -757,7 +765,7 @@ function extractAvatarStoragePath(avatarUrl) {
 }
 
 export async function adminCreateProfile({ name, photoUri = null }) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { profile: null, error: 'Supabase non configuré.' };
   }
   const cleaned = sanitizePlayerName(name);
@@ -765,7 +773,7 @@ export async function adminCreateProfile({ name, photoUri = null }) {
 
   try {
     const avatarUrl = photoUri ? await uploadAvatarFromUri(photoUri, cleaned) : null;
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('profiles')
       .insert({ name: cleaned, avatar_url: avatarUrl })
       .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
@@ -782,7 +790,7 @@ export async function adminCreateProfile({ name, photoUri = null }) {
 }
 
 export async function adminUpdateProfile({ profileId, name, photoUri, clearAvatar = false, previousAvatarUrl = null }) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { profile: null, error: 'Supabase non configuré.' };
   }
   const safeId = sanitizeProfileId(profileId);
@@ -800,7 +808,7 @@ export async function adminUpdateProfile({ profileId, name, photoUri, clearAvata
           : await uploadAvatarFromUri(photoUri, cleaned);
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('profiles')
       .update({ name: cleaned, avatar_url: avatarUrl })
       .eq('id', safeId)
@@ -812,7 +820,7 @@ export async function adminUpdateProfile({ profileId, name, photoUri, clearAvata
     }
 
     // Keep denormalized player_name/avatar_url on race_results synced if desired
-    await supabase
+    await supabaseAdmin
       .from('race_results')
       .update({ player_name: cleaned, avatar_url: avatarUrl })
       .eq('profile_id', safeId);
@@ -820,7 +828,7 @@ export async function adminUpdateProfile({ profileId, name, photoUri, clearAvata
     if (clearAvatar && previousAvatarUrl) {
       const oldPath = extractAvatarStoragePath(previousAvatarUrl);
       if (oldPath) {
-        await supabase.storage.from(AVATARS_BUCKET).remove([oldPath]);
+        await supabaseAdmin.storage.from(AVATARS_BUCKET).remove([oldPath]);
       }
     }
 
@@ -832,19 +840,19 @@ export async function adminUpdateProfile({ profileId, name, photoUri, clearAvata
 }
 
 export async function adminDeleteProfile(profileId, avatarUrl = null) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   const safeId = sanitizeProfileId(profileId);
   if (!safeId) return { ok: false, error: 'ID profil invalide.' };
 
   try {
-    const { error } = await supabase.from('profiles').delete().eq('id', safeId);
+    const { error } = await supabaseAdmin.from('profiles').delete().eq('id', safeId);
     if (error) throw error;
 
     const oldPath = extractAvatarStoragePath(avatarUrl);
     if (oldPath) {
-      await supabase.storage.from(AVATARS_BUCKET).remove([oldPath]);
+      await supabaseAdmin.storage.from(AVATARS_BUCKET).remove([oldPath]);
     }
 
     await logAdminAction('delete_profile', 'profile', String(safeId), {});
@@ -855,7 +863,7 @@ export async function adminDeleteProfile(profileId, avatarUrl = null) {
 }
 
 export async function adminMergeProfiles(sourceProfileId, targetProfileId) {
-  if (!isSupabaseConfigured() || !supabase) {
+  if (!isSupabaseConfigured() || !supabaseAdmin) {
     return { ok: false, movedCount: 0, error: 'Supabase non configuré.' };
   }
   const srcId = sanitizeProfileId(sourceProfileId);
@@ -866,10 +874,10 @@ export async function adminMergeProfiles(sourceProfileId, targetProfileId) {
 
   try {
     const [srcRes, dstRes, srcRowsRes, dstRowsRes] = await Promise.all([
-      supabase.from('profiles').select('id, name, avatar_url').eq('id', srcId).single(),
-      supabase.from('profiles').select('id, name, avatar_url').eq('id', dstId).single(),
-      supabase.from('race_results').select('id, race_id').eq('profile_id', srcId),
-      supabase.from('race_results').select('race_id').eq('profile_id', dstId),
+      supabaseAdmin.from('profiles').select('id, name, avatar_url').eq('id', srcId).single(),
+      supabaseAdmin.from('profiles').select('id, name, avatar_url').eq('id', dstId).single(),
+      supabaseAdmin.from('race_results').select('id, race_id').eq('profile_id', srcId),
+      supabaseAdmin.from('race_results').select('race_id').eq('profile_id', dstId),
     ]);
 
     if (srcRes.error) throw srcRes.error;
@@ -883,12 +891,12 @@ export async function adminMergeProfiles(sourceProfileId, targetProfileId) {
     for (const row of srcRowsRes.data || []) {
       if (dstRaceIds.has(row.race_id)) {
         // Both profiles existed in the same race -> unlink source row so unique index doesn't collide
-        await supabase
+        await supabaseAdmin
           .from('race_results')
           .update({ profile_id: null })
           .eq('id', row.id);
       } else {
-        const { error: mvErr } = await supabase
+        const { error: mvErr } = await supabaseAdmin
           .from('race_results')
           .update({
             profile_id: dstId,
@@ -903,13 +911,13 @@ export async function adminMergeProfiles(sourceProfileId, targetProfileId) {
 
     // Inherit avatar if target had none
     if (!dstRes.data.avatar_url && srcRes.data.avatar_url) {
-      await supabase
+      await supabaseAdmin
         .from('profiles')
         .update({ avatar_url: srcRes.data.avatar_url })
         .eq('id', dstId);
     }
 
-    const { error: delErr } = await supabase.from('profiles').delete().eq('id', srcId);
+    const { error: delErr } = await supabaseAdmin.from('profiles').delete().eq('id', srcId);
     if (delErr) throw delErr;
 
     await logAdminAction('merge_profiles', 'profile', String(dstId), {

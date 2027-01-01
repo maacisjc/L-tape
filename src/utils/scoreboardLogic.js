@@ -234,3 +234,83 @@ export function formatRaceDate(isoString) {
     return date.toISOString().slice(0, 16).replace('T', ' ');
   }
 }
+
+/**
+ * Pure idempotent orchestration for saving a completed race and its results.
+ * Recovers cleanly from a partial network failure where `races` was inserted
+ * on a previous attempt while `race_results` remained empty (count === 0).
+ */
+export async function persistRaceIdempotently({
+  findExistingRace,
+  countRaceResults,
+  resolveResultRows,
+  insertRace,
+  insertRaceResults,
+}) {
+  const existingRace = await findExistingRace();
+  if (existingRace?.id) {
+    const existingCount = Number(await countRaceResults(existingRace.id)) || 0;
+    if (existingCount > 0) {
+      return {
+        saved: true,
+        alreadySaved: true,
+        recoveredResults: false,
+        raceId: existingRace.id,
+        error: null,
+      };
+    }
+
+    const resolvedRows = await resolveResultRows();
+    await insertRaceResults(existingRace.id, resolvedRows);
+    return {
+      saved: true,
+      alreadySaved: false,
+      recoveredResults: true,
+      raceId: existingRace.id,
+      error: null,
+    };
+  }
+
+  const resolvedRows = await resolveResultRows();
+  const raceInsert = await insertRace(resolvedRows);
+
+  if (raceInsert?.duplicate) {
+    const collidedRace = await findExistingRace();
+    if (collidedRace?.id) {
+      const existingCount = Number(await countRaceResults(collidedRace.id)) || 0;
+      if (existingCount === 0) {
+        await insertRaceResults(collidedRace.id, resolvedRows);
+        return {
+          saved: true,
+          alreadySaved: false,
+          recoveredResults: true,
+          raceId: collidedRace.id,
+          error: null,
+        };
+      }
+      return {
+        saved: true,
+        alreadySaved: true,
+        recoveredResults: false,
+        raceId: collidedRace.id,
+        error: null,
+      };
+    }
+    return {
+      saved: true,
+      alreadySaved: true,
+      recoveredResults: false,
+      raceId: null,
+      error: null,
+    };
+  }
+
+  await insertRaceResults(raceInsert.raceId, resolvedRows);
+  return {
+    saved: true,
+    alreadySaved: false,
+    recoveredResults: false,
+    raceId: raceInsert.raceId,
+    error: null,
+  };
+}

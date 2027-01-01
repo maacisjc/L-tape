@@ -149,27 +149,44 @@ export async function claimCompanionPlayer({ raceUid, playerId, deviceId, joinCo
   }
 }
 
-export async function releaseCompanionClaim({ raceUid, playerId, joinCode }) {
+function sanitizeHostToken(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 128);
+  return cleaned.length >= 16 && !cleaned.startsWith('sha256:') ? cleaned : '';
+}
+
+export async function releaseCompanionClaim({
+  raceUid,
+  playerId,
+  hostToken = null,
+  deviceId = null,
+}) {
   if (!isSupabaseConfigured() || !supabase) {
     return { ok: false, error: 'Supabase non configuré.' };
   }
   const safeUid = sanitizeId(raceUid);
   const safePid = sanitizeId(playerId);
-  const safePin = normalizeJoinCode(joinCode);
+  const safeHostToken = sanitizeHostToken(hostToken);
+  const safeDeviceId = sanitizeId(deviceId);
   if (!safeUid || !safePid) {
     return { ok: false, error: 'Paramètres invalides.' };
   }
+  if (!safeHostToken && safeDeviceId.length < 8) {
+    return { ok: false, error: 'Autorisation manquante pour libérer ce dossard.' };
+  }
   try {
-    let query = supabase
-      .from('live_companion_claims')
-      .delete()
-      .eq('race_uid', safeUid)
-      .eq('player_id', safePid);
-    if (isValidJoinCode(safePin)) {
-      query = query.eq('join_code', safePin);
+    const { error } = await supabase.rpc('release_companion_claim', {
+      p_race_uid: safeUid,
+      p_player_id: safePid,
+      p_host_token: safeHostToken || null,
+      p_device_id: safeDeviceId.length >= 8 ? safeDeviceId : null,
+    });
+    if (error) {
+      if (error.code === '42501') {
+        return { ok: false, error: 'Autorisation refusée pour libérer ce dossard.' };
+      }
+      throw error;
     }
-    const { error } = await query;
-    if (error) throw error;
     return { ok: true, error: null };
   } catch (err) {
     return { ok: false, error: err?.message || 'Impossible de libérer ce dossard.' };
@@ -264,18 +281,78 @@ export function subscribeCompanionActions(raceUid, onAction) {
   };
 }
 
-export async function acknowledgeCompanionAction(actionId, status = 'applied', resultNote = '') {
-  if (!isSupabaseConfigured() || !supabase || !actionId) return;
+export function subscribeCompanionActionUpdates({ raceUid, deviceId, onUpdate }) {
+  if (!isSupabaseConfigured() || !supabase || !raceUid || !deviceId) return () => {};
+  const channel = supabase
+    .channel(`companion_action_ack_${raceUid}_${Math.random().toString(36).slice(2, 6)}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'live_companion_actions',
+        filter: `race_uid=eq.${raceUid}`,
+      },
+      (payload) => {
+        if (payload?.new && payload.new.device_id === deviceId) {
+          onUpdate?.(payload.new);
+        }
+      }
+    )
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
+}
+
+export async function fetchCompanionActionsByIds(actionIds = []) {
+  if (!isSupabaseConfigured() || !supabase || !Array.isArray(actionIds) || actionIds.length === 0) {
+    return [];
+  }
+  const cleanIds = actionIds
+    .map((id) => Number(id))
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+  if (cleanIds.length === 0) return [];
   try {
-    await supabase
+    const { data, error } = await supabase
       .from('live_companion_actions')
-      .update({
-        status,
-        result_note: resultNote ? String(resultNote).slice(0, 240) : null,
-      })
-      .eq('id', actionId)
-      .eq('status', 'pending');
+      .select('id, race_uid, device_id, player_id, action_type, status, result_note, processed_at')
+      .in('id', cleanIds);
+    if (error) throw error;
+    return data || [];
+  } catch (err) {
+    console.warn('fetchCompanionActionsByIds failed:', err);
+    return [];
+  }
+}
+
+export async function acknowledgeCompanionAction({
+  actionId,
+  raceUid,
+  hostToken,
+  status = 'applied',
+  resultNote = '',
+}) {
+  if (!isSupabaseConfigured() || !supabase || !actionId) return { ok: false };
+  const safeUid = sanitizeId(raceUid);
+  const safeHostToken = sanitizeHostToken(hostToken);
+  if (!safeUid || !safeHostToken) {
+    console.warn('acknowledgeCompanionAction skipped: missing raceUid or hostToken');
+    return { ok: false };
+  }
+  try {
+    const { error } = await supabase.rpc('ack_companion_action', {
+      p_action_id: Number(actionId),
+      p_race_uid: safeUid,
+      p_host_token: safeHostToken,
+      p_status: status === 'rejected' ? 'rejected' : 'applied',
+      p_result_note: resultNote ? String(resultNote).slice(0, 240) : null,
+    });
+    if (error) throw error;
+    return { ok: true };
   } catch (err) {
     console.warn('acknowledgeCompanionAction failed:', err);
+    return { ok: false, error: err?.message };
   }
 }

@@ -57,8 +57,6 @@ export default function HomeScreen({ navigation }) {
   const { canInstallNative, showIosInstallHint, promptInstall } = usePwaInstall();
   const {
     cloudEnabled,
-    user: authUser,
-    linkedProfile,
     openAccountModal,
   } = usePlayerAuth();
 
@@ -361,52 +359,6 @@ export default function HomeScreen({ navigation }) {
                 textStyle={styles.scoreboardCtaText}
               />
 
-              {cloudEnabled && (
-                <TouchableOpacity
-                  style={[
-                    styles.accountPillBtn,
-                    linkedProfile
-                      ? styles.accountPillVerified
-                      : authUser
-                        ? styles.accountPillPending
-                        : null,
-                  ]}
-                  onPress={openAccountModal}
-                  disabled={isPlaying}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Ouvrir Mon Compte Coureur"
-                >
-                  <Text
-                    style={[
-                      styles.accountPillText,
-                      {
-                        color: linkedProfile
-                          ? COLORS.green
-                          : authUser
-                            ? COLORS.cyan
-                            : COLORS.textSecondary,
-                      },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {linkedProfile
-                      ? `✓ ${linkedProfile.name.toUpperCase()} • PROFIL VÉRIFIÉ`
-                      : authUser
-                        ? 'COMPTE CONNECTÉ • LIER MON PROFIL'
-                        : 'MON COMPTE COUREUR (INVITÉ)'}
-                  </Text>
-                  <Text
-                    style={[
-                      styles.accountPillAction,
-                      { color: linkedProfile ? COLORS.green : COLORS.yellow },
-                    ]}
-                  >
-                    {linkedProfile ? 'GÉRER' : authUser ? 'LIER →' : 'CONNEXION'}
-                  </Text>
-                </TouchableOpacity>
-              )}
-
               {/* Palette des 4 étapes */}
               <View style={styles.disciplineStrip}>
                 {STAGES_LIST.map((st) => (
@@ -510,14 +462,27 @@ export default function HomeScreen({ navigation }) {
           <Text style={styles.footerVersion}>
             L'ÉTAPE • v3.0.0-alpha • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
           </Text>
-          <TouchableOpacity
-            onPress={() => navigation.navigate('Admin')}
-            style={styles.adminEntryBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Ouvrir la console d'administration Direction de Course"
-          >
-            <Text style={styles.adminEntryText}>⚙ DIRECTION DE COURSE</Text>
-          </TouchableOpacity>
+          <View style={styles.footerLinksRow}>
+            {cloudEnabled && (
+              <TouchableOpacity
+                onPress={openAccountModal}
+                disabled={isPlaying}
+                style={styles.adminEntryBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Ouvrir Mon Compte Coureur"
+              >
+                <Text style={styles.adminEntryText}>👤 MON COMPTE COUREUR</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              onPress={() => navigation.navigate('Admin')}
+              style={styles.adminEntryBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Ouvrir la console d'administration Direction de Course"
+            >
+              <Text style={styles.adminEntryText}>⚙ DIRECTION DE COURSE</Text>
+            </TouchableOpacity>
+          </View>
         </View>
       </ScrollView>
     </View>
@@ -873,6 +838,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginTop: 4,
+  },
+  footerLinksRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
   },
   footerVersion: {
     fontFamily: FONTS.mono,

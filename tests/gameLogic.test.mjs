@@ -13,6 +13,7 @@ import {
   revivePlayer,
   completePifPafRanking,
   canUndo,
+  getLastUndoLabel,
   undoLastAction,
   areAllSurvivorsAtFinalLevel,
   triggerEarlyPifPafRanking,
@@ -304,29 +305,73 @@ test('areAllSurvivorsAtFinalLevel and triggerEarlyPifPafRanking work cleanly', (
   assert.equal(areAllSurvivorsAtFinalLevel(state), true);
 
   // Trigger early photo-finish
+  const prevSt = state.st;
   const early = triggerEarlyPifPafRanking(state);
   assert.equal(early.st, 0);
   assert.equal(early.pifPafPendingRanking, true);
+  assert.equal(getLastUndoLabel(early), 'PIF PAF');
   // Once pending, helper returns false
   assert.equal(areAllSurvivorsAtFinalLevel(early), false);
+
+  // Undo restores Pif Paf timer & pending flag
+  const undoneEarly = undoLastAction(early);
+  assert.equal(undoneEarly.st, prevSt);
+  assert.equal(undoneEarly.pifPafPendingRanking, false);
+  assert.equal(areAllSurvivorsAtFinalLevel(undoneEarly), true);
 });
 
-test('revivePlayer enforces max 1 revive per player and drops 1 level (floored at level 1)', () => {
+test('undoLastAction recovers cleanly after RACE_OVER triggered by accidental post-finish DOPÉ', () => {
   let state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
-  // Advance p1 to lvl 5
+  state = { ...state, isPifPafCompleted: true };
+  // p1 finishes, p2 finishes -> race is over (2/2)
+  for (let i = 0; i < 10; i++) state = pressPlayer(state, 'p1', stage).state;
+  assert.equal(isRaceOver(state), false);
+  assert.equal(getLastUndoLabel(state), 'FINI Joueur 1');
+
+  // p2 finishes -> RACE_OVER!
+  for (let i = 0; i < 10; i++) state = pressPlayer(state, 'p2', stage).state;
+  assert.equal(isRaceOver(state), true);
+  assert.equal(getLastUndoLabel(state), 'FINI Joueur 2');
+
+  // Undo last finish -> race is active again!
+  const beforeLastFinish = undoLastAction(state);
+  assert.equal(isRaceOver(beforeLastFinish), false);
+  assert.equal(beforeLastFinish.ps[1].f, false);
+  assert.deepEqual(beforeLastFinish.ranking.map((r) => r.id), ['p1']);
+
+  // Now simulate p2 goes DOPÉ while p1 already finished -> RACE_OVER (1/1 survivors finished)
+  let stateDope = pressPlayer(beforeLastFinish, 'p2', stage).state;
+  // Re-test accidental DOPÉ on p2 when p1 finished and p2 finished
+  assert.equal(isRaceOver(stateDope), true);
+  const dopeRes = vomiPlayer(stateDope, 'p2', stage);
+  assert.equal(dopeRes.state.ps[1].dope, true);
+  assert.equal(isRaceOver(dopeRes.state), true);
+  assert.equal(getLastUndoLabel(dopeRes.state), 'DOPÉ Joueur 2');
+
+  const recovered = undoLastAction(dopeRes.state);
+  assert.equal(recovered.ps[1].dope, false);
+  assert.equal(recovered.ps[1].f, true);
+  assert.deepEqual(recovered.ranking.map((r) => r.id), ['p1', 'p2']);
+});
+
+test('revivePlayer enforces max 1 revive per player, drops 1 level (floored at level 1), and clears isPunctured', () => {
+  let state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
+  // Advance p1 to lvl 5 with an active puncture
   for (let i = 0; i < 4; i++) state = pressPlayer(state, 'p1', stage).state;
   assert.equal(state.ps[0].lvl, 5);
 
-  // Force p1 DNF at lvl 5
+  // Force p1 DNF at lvl 5 while punctured
   state = {
     ...state,
-    ps: state.ps.map((p) => (p.id === 'p1' ? { ...p, dnf: true, t: 0 } : p)),
+    ps: state.ps.map((p) => (p.id === 'p1' ? { ...p, dnf: true, isPunctured: true, t: 0 } : p)),
   };
   state = revivePlayer(state, 'p1', stage);
   assert.equal(state.ps[0].dnf, false);
+  assert.equal(state.ps[0].isPunctured, false);
   assert.equal(state.ps[0].lvl, 4); // dropped 1 level
   assert.equal(state.ps[0].t, stage.data[4].t);
   assert.equal(state.ps[0].revivesUsed, MAX_REVIVES_PER_PLAYER);
+  assert.equal(getLastUndoLabel(state), 'REVIVE Joueur 1');
 
   // Undo revive restores DNF and revivesUsed = 0
   const undoneRevive = undoLastAction(state);

@@ -33,3 +33,21 @@ export const supabase = isSupabaseConfigured()
       },
     })
   : null;
+
+export const supabaseAdmin = isSupabaseConfigured()
+  ? createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+      auth: {
+        ...(Platform.OS !== 'web' ? { storage: AsyncStorage } : {}),
+        storageKey: 'letape-admin-auth',
+        flowType: 'pkce',
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+      },
+      realtime: {
+        params: {
+          eventsPerSecond: 4,
+        },
+      },
+    })
+  : null;

@@ -28,6 +28,8 @@ import {
   claimCompanionPlayer,
   releaseCompanionClaim,
   sendCompanionAction,
+  subscribeCompanionActionUpdates,
+  fetchCompanionActionsByIds,
 } from '../utils/companionService';
 import {
   COMPANION_ADVANCE_COOLDOWN_MS,
@@ -35,6 +37,8 @@ import {
   isValidJoinCode,
   findPreselectedPlayerId,
   getRemainingCooldownMs,
+  resolveCompanionActionVerdict,
+  findReleasedPlayerIds,
 } from '../utils/companionLogic';
 import { getPositions, formatTime, formatGlobalTime } from '../utils/gameLogic';
 import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
@@ -58,7 +62,7 @@ function readUrlPin() {
 export default function CompanionScreen({ route, navigation }) {
   const insets = useSafeAreaInsets();
   const cloudEnabled = isSupabaseConfigured();
-  const { linkedProfile } = usePlayerAuth();
+  const { linkedProfile, user: authUser, openAccountModal } = usePlayerAuth();
 
   const raceUid = String(route?.params?.raceUid || '').trim();
   const initialUrlPin = normalizeJoinCode(route?.params?.pin || '') || readUrlPin();
@@ -86,9 +90,17 @@ export default function CompanionScreen({ route, navigation }) {
   const [lastAdvanceByPlayer, setLastAdvanceByPlayer] = useState({});
   const [confirmVomiId, setConfirmVomiId] = useState(null);
   const [sendingByPlayer, setSendingByPlayer] = useState({});
+  const [pendingByPlayer, setPendingByPlayer] = useState({}); // { [playerId]: { id, actionType } }
+  const [verdictByPlayer, setVerdictByPlayer] = useState({}); // { [playerId]: { tone, text } }
   const [feedback, setFeedback] = useState(null); // { tone: 'success'|'error'|'info', text }
 
   const feedbackTimerRef = useRef(null);
+  const verdictTimersRef = useRef({});
+  const pendingActionIdsRef = useRef({}); // { [actionId]: playerId }
+  const handledVerdictIdsRef = useRef(new Set());
+  const prevMyClaimedIdsRef = useRef(null);
+  const selfReleasedIdsRef = useRef(new Set());
+  const playersRef = useRef([]);
 
   const showFeedback = useCallback((text, tone = 'info') => {
     setFeedback({ text, tone });
@@ -96,12 +108,70 @@ export default function CompanionScreen({ route, navigation }) {
     feedbackTimerRef.current = setTimeout(() => {
       setFeedback(null);
       feedbackTimerRef.current = null;
-    }, 3500);
+    }, 4000);
   }, []);
+
+  const showPlayerVerdict = useCallback((playerId, verdict) => {
+    if (!playerId || !verdict) return;
+    setVerdictByPlayer((curr) => ({ ...curr, [playerId]: verdict }));
+    if (verdictTimersRef.current[playerId]) {
+      clearTimeout(verdictTimersRef.current[playerId]);
+    }
+    verdictTimersRef.current[playerId] = setTimeout(() => {
+      setVerdictByPlayer((curr) => {
+        if (!curr[playerId]) return curr;
+        const next = { ...curr };
+        delete next[playerId];
+        return next;
+      });
+      delete verdictTimersRef.current[playerId];
+    }, 4000);
+  }, []);
+
+  const applyActionVerdict = useCallback(
+    (updatedRow) => {
+      if (!updatedRow || !updatedRow.id || updatedRow.status === 'pending') return;
+      const actionKey = String(updatedRow.id);
+      if (handledVerdictIdsRef.current.has(actionKey)) return;
+
+      const playerId = updatedRow.player_id || pendingActionIdsRef.current[actionKey];
+      const playerObj = playersRef.current.find((p) => p.id === playerId);
+      const verdict = resolveCompanionActionVerdict(updatedRow, playerObj?.name || '');
+      if (!verdict.resolved) return;
+
+      handledVerdictIdsRef.current.add(actionKey);
+      delete pendingActionIdsRef.current[actionKey];
+
+      if (playerId) {
+        setPendingByPlayer((curr) => {
+          if (!curr[playerId]) return curr;
+          if (curr[playerId].id && String(curr[playerId].id) !== actionKey) return curr;
+          const next = { ...curr };
+          delete next[playerId];
+          return next;
+        });
+
+        if (verdict.releaseCooldown) {
+          setLastAdvanceByPlayer((curr) => {
+            if (!(playerId in curr)) return curr;
+            const next = { ...curr };
+            delete next[playerId];
+            return next;
+          });
+        }
+
+        showPlayerVerdict(playerId, { tone: verdict.tone, text: verdict.text });
+      }
+
+      showFeedback(verdict.text, verdict.tone);
+    },
+    [showFeedback, showPlayerVerdict]
+  );
 
   useEffect(() => {
     return () => {
       if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+      Object.values(verdictTimersRef.current).forEach((t) => clearTimeout(t));
     };
   }, []);
 
@@ -141,7 +211,7 @@ export default function CompanionScreen({ route, navigation }) {
     }
   }, [liveRace, initialUrlPin, verifiedPin]);
 
-  // Subscribe Realtime to live_races & live_companion_claims + 5s resync
+  // Subscribe Realtime to live_races, live_companion_claims & live_companion_actions UPDATE + 5s resync
   useEffect(() => {
     if (!cloudEnabled || !raceUid) return undefined;
 
@@ -153,24 +223,40 @@ export default function CompanionScreen({ route, navigation }) {
       const { claims: updated } = await fetchCompanionClaims(raceUid);
       setClaims(updated || []);
     });
+    const unsubActionUpdates = deviceId
+      ? subscribeCompanionActionUpdates({
+          raceUid,
+          deviceId,
+          onUpdate: applyActionVerdict,
+        })
+      : () => {};
+
     const resync = setInterval(async () => {
-      const [raceRes, claimsRes] = await Promise.all([
+      const pendingIds = Object.keys(pendingActionIdsRef.current);
+      const [raceRes, claimsRes, ackRows] = await Promise.all([
         fetchLiveRaceByUid(raceUid),
         fetchCompanionClaims(raceUid),
+        pendingIds.length > 0 ? fetchCompanionActionsByIds(pendingIds) : Promise.resolve([]),
       ]);
       if (raceRes.liveRace) {
         setLiveRace(raceRes.liveRace);
         setSnapshotReceivedAtMs(Date.now());
       }
       setClaims(claimsRes.claims || []);
+      for (const row of ackRows || []) {
+        if (row.status !== 'pending') {
+          applyActionVerdict(row);
+        }
+      }
     }, 5000);
 
     return () => {
       unsubRace();
       unsubClaims();
+      unsubActionUpdates();
       clearInterval(resync);
     };
-  }, [cloudEnabled, raceUid]);
+  }, [cloudEnabled, raceUid, deviceId, applyActionVerdict]);
 
   // 1s tick for interpolated timers & live cooldown countdown
   useEffect(() => {
@@ -185,6 +271,9 @@ export default function CompanionScreen({ route, navigation }) {
     () => (Array.isArray(stateJson.ps) ? stateJson.ps : []),
     [stateJson.ps]
   );
+  useEffect(() => {
+    playersRef.current = players;
+  }, [players]);
   const stageLength = stateJson.stageLength || 20;
   const isPaused = liveRace?.status === 'paused';
   const isEnded = liveRace?.status === 'finished' || liveRace?.status === 'abandoned';
@@ -215,13 +304,51 @@ export default function CompanionScreen({ route, navigation }) {
     }
   }, [verifiedPin, myClaimedIds.length]);
 
-  // If Host releases all of this device's bibs while in controller mode, return to selector
+  // Notify when Host releases one or all bibs owned by this phone (including partial release on shared phone)
   useEffect(() => {
-    if (mode === 'control' && hasAutoSwitchedToControlRef.current && myClaimedIds.length === 0) {
-      setMode('select');
-      showFeedback('Ton dossard a été libéré par l’hôte.', 'info');
+    if (!deviceId) return;
+    if (prevMyClaimedIdsRef.current === null) {
+      prevMyClaimedIdsRef.current = myClaimedIds;
+      return;
     }
-  }, [mode, myClaimedIds.length, showFeedback]);
+
+    const removedIds = findReleasedPlayerIds(prevMyClaimedIdsRef.current, myClaimedIds);
+    prevMyClaimedIdsRef.current = myClaimedIds;
+
+    if (removedIds.length === 0) return;
+
+    const hostRemoved = removedIds.filter((id) => {
+      if (selfReleasedIdsRef.current.has(id)) {
+        selfReleasedIdsRef.current.delete(id);
+        return false;
+      }
+      return true;
+    });
+
+    if (hostRemoved.length === 0) return;
+
+    const names = hostRemoved
+      .map((id) => playersRef.current.find((p) => p.id === id)?.name)
+      .filter(Boolean)
+      .join(', ');
+
+    if (mode === 'control' && myClaimedIds.length === 0) {
+      setMode('select');
+      showFeedback(
+        names
+          ? `Ton dossard (${names}) a été libéré par l’hôte.`
+          : 'Ton dossard a été libéré par l’hôte.',
+        'info'
+      );
+    } else {
+      showFeedback(
+        names
+          ? `Dossard libéré par l’hôte : ${names}.`
+          : 'Un de tes dossards a été libéré par l’hôte.',
+        'info'
+      );
+    }
+  }, [deviceId, mode, myClaimedIds, showFeedback]);
 
   // Auto-preselect signed-in player's verified profile bib if present & available
   useEffect(() => {
@@ -312,13 +439,15 @@ export default function CompanionScreen({ route, navigation }) {
   };
 
   const handleReleaseMine = async (playerId) => {
-    if (!verifiedPin) return;
+    if (!deviceId) return;
+    selfReleasedIdsRef.current.add(playerId);
     const res = await releaseCompanionClaim({
       raceUid,
       playerId,
-      joinCode: verifiedPin,
+      deviceId,
     });
     if (!res.ok) {
+      selfReleasedIdsRef.current.delete(playerId);
       showFeedback(res.error || 'Impossible de libérer.', 'error');
       return;
     }
@@ -330,6 +459,11 @@ export default function CompanionScreen({ route, navigation }) {
   const handleSendAction = async (player, actionType) => {
     if (!deviceId || !verifiedPin || !player) return;
 
+    if (pendingByPlayer[player.id]) {
+      showFeedback('Envoi en cours…', 'info');
+      return;
+    }
+
     if (actionType === 'ADVANCE') {
       const rem = getRemainingCooldownMs(
         lastAdvanceByPlayer[player.id],
@@ -340,9 +474,19 @@ export default function CompanionScreen({ route, navigation }) {
         showFeedback(`Cooldown actif : attends ${Math.ceil(rem / 1000)}s.`, 'info');
         return;
       }
+      setLastAdvanceByPlayer((curr) => ({ ...curr, [player.id]: Date.now() }));
+    } else {
+      setConfirmVomiId(null);
     }
 
     setSendingByPlayer((curr) => ({ ...curr, [player.id]: true }));
+    setPendingByPlayer((curr) => ({
+      ...curr,
+      [player.id]: { id: null, actionType },
+    }));
+    showPlayerVerdict(player.id, { tone: 'info', text: 'Envoi en cours…' });
+    showFeedback('Envoi en cours…', 'info');
+
     const res = await sendCompanionAction({
       raceUid,
       joinCode: verifiedPin,
@@ -352,17 +496,37 @@ export default function CompanionScreen({ route, navigation }) {
     });
     setSendingByPlayer((curr) => ({ ...curr, [player.id]: false }));
 
-    if (res.error) {
-      showFeedback(res.error, 'error');
+    if (res.error || !res.action) {
+      setPendingByPlayer((curr) => {
+        const next = { ...curr };
+        delete next[player.id];
+        return next;
+      });
+      if (actionType === 'ADVANCE') {
+        setLastAdvanceByPlayer((curr) => {
+          const next = { ...curr };
+          delete next[player.id];
+          return next;
+        });
+      }
+      const errMsg = res.error || "Impossible d'envoyer l'action.";
+      showPlayerVerdict(player.id, { tone: 'error', text: `⚠ ${errMsg}` });
+      showFeedback(errMsg, 'error');
       return;
     }
 
-    if (actionType === 'ADVANCE') {
-      setLastAdvanceByPlayer((curr) => ({ ...curr, [player.id]: Date.now() }));
-      showFeedback(`+1 envoyé pour ${player.name} !`, 'success');
-    } else {
-      setConfirmVomiId(null);
-      showFeedback(`🤮 Vomi envoyé pour ${player.name}.`, 'info');
+    const actionKey = String(res.action.id);
+    if (res.action.status && res.action.status !== 'pending') {
+      applyActionVerdict(res.action);
+      return;
+    }
+
+    if (!handledVerdictIdsRef.current.has(actionKey)) {
+      pendingActionIdsRef.current[actionKey] = player.id;
+      setPendingByPlayer((curr) => ({
+        ...curr,
+        [player.id]: { id: res.action.id, actionType },
+      }));
     }
   };
 
@@ -375,6 +539,44 @@ export default function CompanionScreen({ route, navigation }) {
     () => findPreselectedPlayerId(players, linkedProfile),
     [players, linkedProfile]
   );
+
+  const handleRetryLoad = () => {
+    setLoading(true);
+    setLoadError(null);
+    refreshAll();
+  };
+
+  const renderAccountButton = () => {
+    if (!cloudEnabled) return null;
+    return (
+      <TouchableOpacity
+        style={[
+          styles.accountMiniBtn,
+          linkedProfile && styles.accountMiniBtnVerified,
+          !linkedProfile && authUser && styles.accountMiniBtnConnected,
+        ]}
+        onPress={openAccountModal}
+        activeOpacity={0.8}
+        accessibilityRole="button"
+        accessibilityLabel="Ouvrir Mon Compte Coureur"
+      >
+        <Text
+          style={[
+            styles.accountMiniBtnText,
+            linkedProfile && { color: COLORS.green },
+            !linkedProfile && authUser && { color: COLORS.cyan },
+          ]}
+          numberOfLines={1}
+        >
+          {linkedProfile
+            ? `✓ ${linkedProfile.name.toUpperCase()}`
+            : authUser
+              ? '👤 LIER PROFIL'
+              : '👤 MON COMPTE COUREUR'}
+        </Text>
+      </TouchableOpacity>
+    );
+  };
 
   // =========================================================================
   // LOADING / ERROR STATES
@@ -401,12 +603,58 @@ export default function CompanionScreen({ route, navigation }) {
               {!cloudEnabled ? 'SUPABASE NON CONFIGURÉ' : 'COURSE INTROUVABLE'}
             </Text>
             <Text style={styles.desc}>
-              {loadError || "Cette course n'existe pas ou n'est plus active."}
+              {loadError || "Cette course n'existe pas, n'est pas encore synchronisée ou n'est plus active."}
             </Text>
+            {cloudEnabled && Boolean(raceUid) && (
+              <FlandersButton
+                label="↻  RÉESSAYER"
+                onPress={handleRetryLoad}
+                bgColor={COLORS.cyan}
+              />
+            )}
             <FlandersButton
               label="RETOUR À L'ACCUEIL"
               onPress={() => navigation.reset({ index: 0, routes: [{ name: 'Home' }] })}
               bgColor={COLORS.yellow}
+              variant={cloudEnabled && Boolean(raceUid) ? 'ghost' : 'solid'}
+            />
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  // =========================================================================
+  // RACE ALREADY ENDED (CHECKED BEFORE PIN GATE)
+  // =========================================================================
+  if (isEnded) {
+    return (
+      <View style={[styles.container, styles.centered, { padding: 20, paddingTop: insets.top }]}>
+        <StatusBar barStyle="light-content" backgroundColor={COLORS.bg} />
+        <View style={styles.card}>
+          <CobbleRibbon color={COLORS.yellow} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
+          <View style={styles.cardBody}>
+            <View style={styles.cardHeaderRow}>
+              <Text style={[styles.eyebrow, { color: COLORS.yellow, flex: 1 }]}>
+                COURSE TERMINÉE • {liveRace.stage_title}
+              </Text>
+              {renderAccountButton()}
+            </View>
+            <Text style={styles.title}>
+              {liveRace.status === 'abandoned' ? 'COURSE ABANDONNÉE' : 'ARRIVÉE OFFICIELLE'}
+            </Text>
+            <Text style={styles.desc}>
+              Merci d'avoir utilisé le mode compagnon ! Consulte les résultats finaux sur l'écran principal ou dans le tableau des scores.
+            </Text>
+            <FlandersButton
+              label="TABLEAU DES SCORES"
+              onPress={() => navigation.navigate('Scoreboard')}
+              bgColor={COLORS.cyan}
+            />
+            <FlandersButton
+              label="ACCUEIL"
+              onPress={() => navigation.reset({ index: 0, routes: [{ name: 'Home' }] })}
+              variant="ghost"
             />
           </View>
         </View>
@@ -425,9 +673,12 @@ export default function CompanionScreen({ route, navigation }) {
           <View style={styles.card}>
             <CobbleRibbon color={COLORS.cyan} bgColor={COLORS.bgDeep} rows={1} cellSize={12} width={440} />
             <View style={styles.cardBody}>
-              <Text style={[styles.eyebrow, { color: COLORS.cyan }]}>
-                📱 MODE COMPAGNON • {liveRace.stage_title}
-              </Text>
+              <View style={styles.cardHeaderRow}>
+                <Text style={[styles.eyebrow, { color: COLORS.cyan, flex: 1 }]}>
+                  📱 MODE COMPAGNON • {liveRace.stage_title}
+                </Text>
+                {renderAccountButton()}
+              </View>
               <Text style={styles.title}>CODE PIN REQUIS</Text>
               <Text style={styles.desc}>
                 Entre le code à 4 chiffres affiché dans la fenêtre « REJOINDRE (QR) » sur l'écran principal.
@@ -483,29 +734,32 @@ export default function CompanionScreen({ route, navigation }) {
       <View style={styles.topBar}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.topEyebrow} numberOfLines={1}>
-            {isEnded ? 'TERMINÉE' : isPaused ? '⏸ EN PAUSE' : '● EN DIRECT'} • {liveRace.stage_title}
+            {isPaused ? '⏸ EN PAUSE' : '● EN DIRECT'} • {liveRace.stage_title}
           </Text>
           <Text style={styles.topMeta}>
             ⏱ {formatGlobalTime(interpolatedGlobalTimer)} • PIN {verifiedPin}
           </Text>
         </View>
-        {mode === 'control' ? (
-          <TouchableOpacity
-            style={styles.topSwitchBtn}
-            onPress={() => setMode('select')}
-            accessibilityRole="button"
-          >
-            <Text style={styles.topSwitchBtnText}>DOSSARDS ({myClaimedIds.length})</Text>
-          </TouchableOpacity>
-        ) : myClaimedIds.length > 0 ? (
-          <TouchableOpacity
-            style={[styles.topSwitchBtn, { borderColor: COLORS.green }]}
-            onPress={() => setMode('control')}
-            accessibilityRole="button"
-          >
-            <Text style={[styles.topSwitchBtnText, { color: COLORS.green }]}>CONTRÔLER →</Text>
-          </TouchableOpacity>
-        ) : null}
+        <View style={styles.topBarActions}>
+          {renderAccountButton()}
+          {mode === 'control' ? (
+            <TouchableOpacity
+              style={styles.topSwitchBtn}
+              onPress={() => setMode('select')}
+              accessibilityRole="button"
+            >
+              <Text style={styles.topSwitchBtnText}>DOSSARDS ({myClaimedIds.length})</Text>
+            </TouchableOpacity>
+          ) : myClaimedIds.length > 0 ? (
+            <TouchableOpacity
+              style={[styles.topSwitchBtn, { borderColor: COLORS.green }]}
+              onPress={() => setMode('control')}
+              accessibilityRole="button"
+            >
+              <Text style={[styles.topSwitchBtnText, { color: COLORS.green }]}>CONTRÔLER →</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
       </View>
 
       {/* Race announcement banner from Admin */}
@@ -571,29 +825,7 @@ export default function CompanionScreen({ route, navigation }) {
         ]}
         showsVerticalScrollIndicator={false}
       >
-        {isEnded ? (
-          <View style={styles.card}>
-            <View style={styles.cardBody}>
-              <Text style={[styles.eyebrow, { color: COLORS.yellow }]}>COURSE TERMINÉE</Text>
-              <Text style={styles.title}>
-                {liveRace.status === 'abandoned' ? 'COURSE ABANDONNÉE' : 'ARRIVÉE OFFICIELLE'}
-              </Text>
-              <Text style={styles.desc}>
-                Merci d'avoir utilisé le mode compagnon ! Consulte les résultats finaux sur l'écran principal ou dans le tableau des scores.
-              </Text>
-              <FlandersButton
-                label="TABLEAU DES SCORES"
-                onPress={() => navigation.navigate('Scoreboard')}
-                bgColor={COLORS.cyan}
-              />
-              <FlandersButton
-                label="ACCUEIL"
-                onPress={() => navigation.reset({ index: 0, routes: [{ name: 'Home' }] })}
-                variant="ghost"
-              />
-            </View>
-          </View>
-        ) : mode === 'select' ? (
+        {mode === 'select' ? (
           /* ================================================================
            * ÉTAPE 2 : SÉLECTION / REVENDICATION DES DOSSARDS (1 OU PLUSIEURS)
            * ================================================================ */
@@ -720,6 +952,9 @@ export default function CompanionScreen({ route, navigation }) {
               );
               const remCooldownSec = Math.ceil(remCooldownMs / 1000);
               const sending = Boolean(sendingByPlayer[p.id]);
+              const pendingAction = pendingByPlayer[p.id] || null;
+              const isAwaitingVerdict = sending || Boolean(pendingAction);
+              const playerVerdict = verdictByPlayer[p.id] || null;
               const canAdvance =
                 !isPaused &&
                 !isEnded &&
@@ -727,7 +962,7 @@ export default function CompanionScreen({ route, navigation }) {
                 !p.dope &&
                 !p.f &&
                 !isWaitingPifPaf &&
-                !sending &&
+                !isAwaitingVerdict &&
                 remCooldownMs === 0;
               const canVomi =
                 !isPaused &&
@@ -736,7 +971,7 @@ export default function CompanionScreen({ route, navigation }) {
                 !p.dope &&
                 !isValidatedFinish &&
                 (p.f || p.lvl > 1) &&
-                !sending;
+                !isAwaitingVerdict;
 
               const accent = p.dnf
                 ? '#666666'
@@ -816,12 +1051,30 @@ export default function CompanionScreen({ route, navigation }) {
                     </Text>
                   </View>
 
+                  {/* Per-player live verdict badge */}
+                  {playerVerdict ? (
+                    <View
+                      style={[
+                        styles.verdictBanner,
+                        playerVerdict.tone === 'success'
+                          ? styles.verdictSuccess
+                          : playerVerdict.tone === 'error'
+                            ? styles.verdictError
+                            : styles.verdictPending,
+                      ]}
+                    >
+                      <Text style={styles.verdictText} numberOfLines={2}>
+                        {playerVerdict.text}
+                      </Text>
+                    </View>
+                  ) : null}
+
                   {/* 2 BIG ACTION BUTTONS */}
                   <View style={{ gap: 10 }}>
                     <FlandersButton
                       label={
-                        sending
-                          ? 'ENVOI...'
+                        isAwaitingVerdict
+                          ? 'ENVOI EN COURS…'
                           : remCooldownSec > 0
                             ? `ATTENDS ${remCooldownSec}s...`
                             : 'NIVEAU SUIVANT (+1)  →'
@@ -945,6 +1198,68 @@ const styles = StyleSheet.create({
     ...SHAPES.badge,
   },
   topSwitchBtnText: { fontFamily: FONTS.mono, color: COLORS.yellow, fontSize: 10, fontWeight: '800' },
+  topBarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  cardHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  accountMiniBtn: {
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.surface,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    maxWidth: 155,
+    ...SHAPES.badge,
+  },
+  accountMiniBtnVerified: {
+    borderColor: COLORS.green,
+    backgroundColor: '#0A1E13',
+  },
+  accountMiniBtnConnected: {
+    borderColor: COLORS.cyan,
+    backgroundColor: '#0C1E24',
+  },
+  accountMiniBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  verdictBanner: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    ...SHAPES.badge,
+  },
+  verdictSuccess: {
+    backgroundColor: '#0A2416',
+    borderColor: COLORS.green,
+  },
+  verdictError: {
+    backgroundColor: '#2A080A',
+    borderColor: COLORS.red,
+  },
+  verdictPending: {
+    backgroundColor: '#0C1E24',
+    borderColor: COLORS.cyan,
+  },
+  verdictText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 11,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
 
   announcementBar: {
     backgroundColor: COLORS.yellow,

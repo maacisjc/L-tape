@@ -10,6 +10,7 @@ import {
   undoLastAction,
   canUndo,
   generateJoinCode,
+  generateHostToken,
 } from '../src/utils/gameLogic.js';
 import {
   COMPANION_ADVANCE_COOLDOWN_MS,
@@ -21,6 +22,8 @@ import {
   getRemainingCooldownMs,
   appendCompanionLog,
   processCompanionAction,
+  resolveCompanionActionVerdict,
+  findReleasedPlayerIds,
 } from '../src/utils/companionLogic.js';
 import { generateQrMatrix, computeRsBlock, gfMul } from '../src/utils/qrCode.js';
 
@@ -42,6 +45,10 @@ test('generateJoinCode produces 4-digit codes stored in initial race state', () 
   const state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.1234);
   assert.equal(isValidJoinCode(state.joinCode), true);
   assert.equal(state.joinCode, '1234');
+  assert.equal(typeof state.hostToken, 'string');
+  assert.equal(state.hostToken.length >= 16, true);
+  assert.equal(state.hostToken.startsWith('sha256:'), false);
+  assert.notEqual(generateHostToken(), generateHostToken());
 });
 
 test('penalizePlayerLevel drops 1 level, floors at 1, resets timer, never triggers DOPÉ, supports undo', () => {
@@ -60,13 +67,22 @@ test('penalizePlayerLevel drops 1 level, floors at 1, resets timer, never trigge
   const undone = undoLastAction(state);
   assert.equal(undone.ps[0].lvl, 3);
 
-  // Drop to level 1 and floor at 1
+  // Drop to level 1, then penalize at level 1 MUST be a pure no-op (no timer reset, no undo snapshot)
   state = penalizePlayerLevel(state, stage.data, 'p1');
   assert.equal(state.ps[0].lvl, 1);
   assert.equal(state.ps[0].t, stage.data[1].t);
-  state = penalizePlayerLevel(state, stage.data, 'p1');
-  assert.equal(state.ps[0].lvl, 1);
-  assert.equal(state.ps[0].dope, false);
+
+  const tickedAtLvl1 = {
+    ...state,
+    ps: state.ps.map((p) => (p.id === 'p1' ? { ...p, t: 42 } : p)),
+  };
+  const undoLenBefore = tickedAtLvl1.undoStack.length;
+  const unchangedAtLvl1 = penalizePlayerLevel(tickedAtLvl1, stage.data, 'p1');
+  assert.equal(unchangedAtLvl1, tickedAtLvl1);
+  assert.equal(unchangedAtLvl1.ps[0].lvl, 1);
+  assert.equal(unchangedAtLvl1.ps[0].t, 42);
+  assert.equal(unchangedAtLvl1.undoStack.length, undoLenBefore);
+  assert.equal(unchangedAtLvl1.ps[0].dope, false);
 
   // Never affects DNF / DOPÉ / finished players
   state = {
@@ -302,4 +318,50 @@ test('generateQrMatrix produces structurally valid matrices with zero Reed-Solom
       assert.equal(qr.modules[i][6], i % 2 === 0);
     }
   }
+});
+
+test('resolveCompanionActionVerdict and findReleasedPlayerIds handle applied, rejected, pending, and partial Host release', () => {
+  const pending = resolveCompanionActionVerdict(
+    { id: 10, status: 'pending', result_note: null },
+    'Eddy'
+  );
+  assert.equal(pending.resolved, false);
+  assert.equal(pending.releaseCooldown, false);
+  assert.equal(pending.tone, 'info');
+
+  const applied = resolveCompanionActionVerdict(
+    { id: 11, status: 'applied', result_note: 'LVL 03 (+1)' },
+    'Eddy'
+  );
+  assert.equal(applied.resolved, true);
+  assert.equal(applied.accepted, true);
+  assert.equal(applied.releaseCooldown, false);
+  assert.equal(applied.tone, 'success');
+  assert.match(applied.text, /VALIDÉ/);
+  assert.match(applied.text, /Eddy/);
+
+  const rejected = resolveCompanionActionVerdict(
+    { id: 12, status: 'rejected', result_note: 'Course actuellement en pause.' },
+    'Eddy'
+  );
+  assert.equal(rejected.resolved, true);
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.releaseCooldown, true);
+  assert.equal(rejected.tone, 'error');
+  assert.match(rejected.text, /REFUSÉ/);
+  assert.match(rejected.text, /pause/i);
+
+  const rejectedDefault = resolveCompanionActionVerdict(
+    { id: 13, status: 'rejected', result_note: '' },
+    'Eddy'
+  );
+  assert.equal(rejectedDefault.releaseCooldown, true);
+  assert.match(rejectedDefault.text, /REFUSÉ/);
+
+  // Partial release on shared phone (p1 released by Host, p2 still owned)
+  assert.deepEqual(findReleasedPlayerIds(['p1', 'p2'], ['p2']), ['p1']);
+  // Full release
+  assert.deepEqual(findReleasedPlayerIds(['p1'], []), ['p1']);
+  // Added bib -> no release
+  assert.deepEqual(findReleasedPlayerIds(['p1'], ['p1', 'p2']), []);
 });

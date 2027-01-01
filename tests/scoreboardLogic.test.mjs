@@ -6,6 +6,7 @@ import {
   buildRaceResultRows,
   aggregateLeaderboard,
   filterRacesByStage,
+  persistRaceIdempotently,
 } from '../src/utils/scoreboardLogic.js';
 import { isSafeImageUri, sanitizePlayer } from '../src/utils/security.js';
 
@@ -117,4 +118,79 @@ test('security allowlists Supabase project avatar URLs while still blocking exte
 
   const cleaned = sanitizePlayer({ id: 'p1', profileId: 42, name: 'Michi', photo: null });
   assert.equal(cleaned.profileId, 42);
+});
+
+test('persistRaceIdempotently recovers missing race_results after a partial save failure', async () => {
+  // 1. Existing race with 0 results (partial failure on previous attempt) -> must insert results!
+  let insertedForRaceId = null;
+  let insertedRows = null;
+  let raceInsertCalled = false;
+
+  const recovered = await persistRaceIdempotently({
+    findExistingRace: async () => ({ id: 77 }),
+    countRaceResults: async () => 0,
+    resolveResultRows: async () => [
+      { player_name: 'Alice', rank: 1, status: 'finished', points: 10 },
+      { player_name: 'Bob', rank: 2, status: 'finished', points: 6 },
+    ],
+    insertRace: async () => {
+      raceInsertCalled = true;
+      return { duplicate: false, raceId: 999 };
+    },
+    insertRaceResults: async (raceId, rows) => {
+      insertedForRaceId = raceId;
+      insertedRows = rows;
+    },
+  });
+
+  assert.equal(raceInsertCalled, false);
+  assert.equal(insertedForRaceId, 77);
+  assert.equal(insertedRows.length, 2);
+  assert.equal(recovered.saved, true);
+  assert.equal(recovered.alreadySaved, false);
+  assert.equal(recovered.recoveredResults, true);
+  assert.equal(recovered.raceId, 77);
+
+  // 2. Existing race with results already present -> pure no-op idempotency
+  let insertResultsCalled = false;
+  const alreadyDone = await persistRaceIdempotently({
+    findExistingRace: async () => ({ id: 77 }),
+    countRaceResults: async () => 2,
+    resolveResultRows: async () => {
+      throw new Error('should not resolve rows when already saved');
+    },
+    insertRace: async () => {
+      throw new Error('should not insert race when already saved');
+    },
+    insertRaceResults: async () => {
+      insertResultsCalled = true;
+    },
+  });
+
+  assert.equal(insertResultsCalled, false);
+  assert.equal(alreadyDone.saved, true);
+  assert.equal(alreadyDone.alreadySaved, true);
+  assert.equal(alreadyDone.recoveredResults, false);
+  assert.equal(alreadyDone.raceId, 77);
+
+  // 3. Brand-new race -> inserts race then results
+  const ops = [];
+  const fresh = await persistRaceIdempotently({
+    findExistingRace: async () => null,
+    countRaceResults: async () => 0,
+    resolveResultRows: async () => [{ player_name: 'Alice', rank: 1, status: 'finished', points: 10 }],
+    insertRace: async () => {
+      ops.push('insertRace');
+      return { duplicate: false, raceId: 88 };
+    },
+    insertRaceResults: async (raceId, rows) => {
+      ops.push(`insertResults:${raceId}:${rows.length}`);
+    },
+  });
+
+  assert.deepEqual(ops, ['insertRace', 'insertResults:88:1']);
+  assert.equal(fresh.saved, true);
+  assert.equal(fresh.alreadySaved, false);
+  assert.equal(fresh.recoveredResults, false);
+  assert.equal(fresh.raceId, 88);
 });

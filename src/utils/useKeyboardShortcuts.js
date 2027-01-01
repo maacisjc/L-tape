@@ -14,7 +14,7 @@ function isEditableTarget(target) {
   );
 }
 
-export function useKeyboardShortcuts(handler, enabled = true) {
+export function useKeyboardShortcuts(handler, enabled = true, { allowModifiers = false } = {}) {
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
 
@@ -24,12 +24,12 @@ export function useKeyboardShortcuts(handler, enabled = true) {
     }
 
     const onKeyDown = (event) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!allowModifiers && (event.metaKey || event.ctrlKey || event.altKey)) return;
       if (isEditableTarget(event.target)) return;
       handlerRef.current?.(event);
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [enabled]);
+  }, [enabled, allowModifiers]);
 }

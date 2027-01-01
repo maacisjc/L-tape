@@ -15,6 +15,7 @@ export const DEFAULT_GAME_SETTINGS = {
   id: 1,
   points_by_rank: { ...DEFAULT_POINTS_BY_RANK },
   pif_paf_duration: 600,
+  ravito_enabled: false,
   global_banner_text: '',
   global_banner_color: '#F7E300',
   global_banner_active: false,
@@ -98,10 +99,16 @@ export function normalizeGameSettings(raw) {
     };
   }
 
+  const rawRavito =
+    raw.ravito_enabled !== undefined
+      ? raw.ravito_enabled
+      : raw.stage_overrides?._flags?.ravito_enabled;
+
   return {
     id: 1,
     points_by_rank: normalizePointsByRank(raw.points_by_rank),
     pif_paf_duration: clampInt(raw.pif_paf_duration, 60, 3600, DEFAULT_GAME_SETTINGS.pif_paf_duration),
+    ravito_enabled: Boolean(rawRavito),
     global_banner_text: typeof raw.global_banner_text === 'string'
       ? raw.global_banner_text.trim().slice(0, 200)
       : '',

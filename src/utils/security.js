@@ -240,6 +240,7 @@ export function sanitizeRaceState(rawState, stagesMap) {
       dope: Boolean(rawP.dope),
       isPunctured: Boolean(rawP.isPunctured),
       puncturedOnce: Boolean(rawP.puncturedOnce),
+      revivesUsed: clampInt(rawP.revivesUsed, 0, 10, 0),
       punctureLvl: clampInt(rawP.punctureLvl, 1, stageLength, Math.min(4, stageLength)),
     });
   }
@@ -299,6 +300,8 @@ export function sanitizeRaceState(rawState, stagesMap) {
     raceUid,
     stageKey,
     stageLength,
+    pifPafDuration: clampInt(rawState.pifPafDuration, 60, 3600, 600),
+    ravitoEnabled: Boolean(rawState.ravitoEnabled),
     globalTimer: clampInt(rawState.globalTimer, 0, MAX_GLOBAL_TIMER_SECONDS, 0),
     ps: cleanPs,
     spr: Boolean(rawState.spr),
@@ -309,6 +312,7 @@ export function sanitizeRaceState(rawState, stagesMap) {
     ravitoVisited: cleanRavitoVisited,
     ravitoTriggered: cleanRavitoTriggered,
     ranking: cleanRanking,
+    undoStack: [],
     savedAt: clampInt(rawState.savedAt, 0, Number.MAX_SAFE_INTEGER, Date.now()),
   };
 }

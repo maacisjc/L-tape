@@ -22,6 +22,7 @@ import { loadActiveRace, clearActiveRace } from '../utils/storage';
 import { formatGlobalTime } from '../utils/gameLogic';
 import { DEFAULT_GAME_SETTINGS } from '../utils/gameConfig';
 import { fetchGameSettings, subscribeGameSettings } from '../utils/adminService';
+import { usePlayerAuth } from '../context/PlayerAuthContext';
 import { usePwaInstall } from '../utils/pwa';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, getInkForColor } from '../theme/flandersTheme';
@@ -54,6 +55,12 @@ export default function HomeScreen({ navigation }) {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const { canInstallNative, showIosInstallHint, promptInstall } = usePwaInstall();
+  const {
+    cloudEnabled,
+    user: authUser,
+    linkedProfile,
+    openAccountModal,
+  } = usePlayerAuth();
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [savedRace, setSavedRace] = useState(null);
@@ -153,12 +160,14 @@ export default function HomeScreen({ navigation }) {
         navigation.navigate('Admin');
         return;
       }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'Enter' && !isPlaying && !gameSettings.maintenance_mode) {
         e.preventDefault();
         handlePressPlay();
       }
     },
-    isFocused
+    isFocused,
+    { allowModifiers: true }
   );
 
   const handleResumeRace = () => {
@@ -352,6 +361,52 @@ export default function HomeScreen({ navigation }) {
                 textStyle={styles.scoreboardCtaText}
               />
 
+              {cloudEnabled && (
+                <TouchableOpacity
+                  style={[
+                    styles.accountPillBtn,
+                    linkedProfile
+                      ? styles.accountPillVerified
+                      : authUser
+                        ? styles.accountPillPending
+                        : null,
+                  ]}
+                  onPress={openAccountModal}
+                  disabled={isPlaying}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Ouvrir Mon Compte Coureur"
+                >
+                  <Text
+                    style={[
+                      styles.accountPillText,
+                      {
+                        color: linkedProfile
+                          ? COLORS.green
+                          : authUser
+                            ? COLORS.cyan
+                            : COLORS.textSecondary,
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {linkedProfile
+                      ? `✓ ${linkedProfile.name.toUpperCase()} • PROFIL VÉRIFIÉ`
+                      : authUser
+                        ? 'COMPTE CONNECTÉ • LIER MON PROFIL'
+                        : 'MON COMPTE COUREUR (INVITÉ)'}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.accountPillAction,
+                      { color: linkedProfile ? COLORS.green : COLORS.yellow },
+                    ]}
+                  >
+                    {linkedProfile ? 'GÉRER' : authUser ? 'LIER →' : 'CONNEXION'}
+                  </Text>
+                </TouchableOpacity>
+              )}
+
               {/* Palette des 4 étapes */}
               <View style={styles.disciplineStrip}>
                 {STAGES_LIST.map((st) => (
@@ -453,7 +508,7 @@ export default function HomeScreen({ navigation }) {
 
         <View style={styles.footerRow}>
           <Text style={styles.footerVersion}>
-            L'ÉTAPE • v2.9 • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
+            L'ÉTAPE • v3.0.0-alpha • FLANDERS EDITION{Platform.OS === 'web' && isWideDesktop ? ' • ENTRÉE POUR JOUER' : ''}
           </Text>
           <TouchableOpacity
             onPress={() => navigation.navigate('Admin')}
@@ -630,6 +685,39 @@ const styles = StyleSheet.create({
   scoreboardCtaText: {
     fontSize: 13,
     letterSpacing: 1.5,
+  },
+  accountPillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    ...SHAPES.badge,
+  },
+  accountPillVerified: {
+    borderColor: COLORS.green,
+    backgroundColor: '#0A1E13',
+  },
+  accountPillPending: {
+    borderColor: COLORS.cyan,
+    backgroundColor: '#0C1E24',
+  },
+  accountPillText: {
+    flex: 1,
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  accountPillAction: {
+    fontFamily: FONTS.mono,
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.9,
   },
   disciplineStrip: {
     flexDirection: 'row',

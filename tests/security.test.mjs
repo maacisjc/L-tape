@@ -76,10 +76,13 @@ test('sanitizeRaceState rejects unknown/prototype stageKeys and clamps tampered 
 
   const tampered = {
     stageKey: 'la_soif',
+    pifPafDuration: 450,
+    ravitoEnabled: 1,
     globalTimer: -999,
     st: 999999,
     spr: 1,
     sprintActivatorId: 'ghost_id',
+    undoStack: [{ fake: true }],
     ps: [
       {
         id: 'p1',
@@ -88,6 +91,7 @@ test('sanitizeRaceState rejects unknown/prototype stageKeys and clamps tampered 
         lvl: 999,
         t: -50,
         n: 1,
+        revivesUsed: 99,
       },
       {
         id: 'p2',
@@ -113,6 +117,9 @@ test('sanitizeRaceState rejects unknown/prototype stageKeys and clamps tampered 
   const clean = sanitizeRaceState(tampered, STAGES);
   assert.ok(clean);
   assert.equal(clean.stageLength, 10);
+  assert.equal(clean.pifPafDuration, 450);
+  assert.equal(clean.ravitoEnabled, true);
+  assert.deepEqual(clean.undoStack, []);
   assert.equal(clean.globalTimer, 0);
   assert.equal(clean.st, 3600);
   assert.equal(clean.sprintActivatorId, null);
@@ -120,6 +127,8 @@ test('sanitizeRaceState rejects unknown/prototype stageKeys and clamps tampered 
   assert.equal(clean.ps[0].photo, null);
   assert.equal(clean.ps[0].lvl, 10);
   assert.equal(clean.ps[0].t, 0);
+  assert.equal(clean.ps[0].revivesUsed, 10);
+  assert.equal(clean.ps[1].revivesUsed, 0);
   assert.equal(clean.ps[1].lvl, 1);
   assert.equal(clean.ps[1].photo, 'data:image/jpeg;base64,/9j/4AAQ');
   assert.deepEqual(clean.ranking.map((r) => r.id), ['p1']);

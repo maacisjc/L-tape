@@ -35,6 +35,8 @@ import {
   createProfile,
   updateProfile,
 } from '../utils/supabaseService';
+import { isProfileVerified, canUserEditProfile } from '../utils/playerAuthLogic';
+import { usePlayerAuth } from '../context/PlayerAuthContext';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
 import { COLORS, FONTS, SHAPES, LAYOUT } from '../theme/flandersTheme';
 import {
@@ -51,6 +53,13 @@ export default function PlayersScreen({ navigation }) {
   const isFocused = useIsFocused();
   const useNativeDriver = Platform.OS !== 'web';
   const cloudEnabled = isSupabaseConfigured();
+  const {
+    user: authUser,
+    isAdmin: isAuthAdmin,
+    linkedProfile,
+    profilesVersion,
+    openAccountModal,
+  } = usePlayerAuth();
 
   const [players, setPlayers] = useState([]);
   const [hydrated, setHydrated] = useState(false);
@@ -102,7 +111,7 @@ export default function PlayersScreen({ navigation }) {
     if (isFocused && cloudEnabled) {
       refreshProfiles();
     }
-  }, [isFocused, cloudEnabled, refreshProfiles]);
+  }, [isFocused, cloudEnabled, profilesVersion, refreshProfiles]);
 
   // Synchroniser localement les noms/photos des joueurs déjà liés à un profil Supabase
   useEffect(() => {
@@ -314,8 +323,59 @@ export default function PlayersScreen({ navigation }) {
     closeModal();
   };
 
+  const savedProfilesById = useMemo(
+    () => new Map(savedProfiles.map((p) => [p.id, p])),
+    [savedProfiles]
+  );
+
+  const editingRemoteProfile = editingProfileId
+    ? savedProfilesById.get(editingProfileId) || null
+    : null;
+  const isEditingProtectedProfile = Boolean(
+    editingRemoteProfile &&
+      !canUserEditProfile(editingRemoteProfile, authUser?.id, isAuthAdmin)
+  );
+
+  const isLinkedProfileInStartlist = useMemo(() => {
+    if (!linkedProfile) return false;
+    return players.some(
+      (p) =>
+        (p.profileId && p.profileId === linkedProfile.id) ||
+        normalizeProfileName(p.name) === normalizeProfileName(linkedProfile.name)
+    );
+  }, [players, linkedProfile]);
+
+  const handleAddLinkedProfile = useCallback(() => {
+    if (!linkedProfile) return;
+    if (isLinkedProfileInStartlist) {
+      showNotice(`${linkedProfile.name} est déjà sur la grille de départ.`);
+      return;
+    }
+    if (players.length >= MAX_PLAYERS) {
+      showNotice(`Limite atteinte : maximum ${MAX_PLAYERS} joueurs.`);
+      return;
+    }
+    setPlayers((curr) => [
+      ...curr,
+      {
+        id: generateSecureId('p'),
+        profileId: linkedProfile.id,
+        name: linkedProfile.name,
+        photo: linkedProfile.avatar_url || null,
+      },
+    ]);
+    showNotice(`✓ ${linkedProfile.name} ajouté à la grille !`);
+  }, [linkedProfile, isLinkedProfileInStartlist, players.length, showNotice]);
+
   const handleSavePlayer = async () => {
     if (isSavingProfile) return;
+    if (isEditingProtectedProfile) {
+      setModalNotice(
+        'Ce profil est vérifié et protégé. Seul son propriétaire (ou un admin) peut modifier son nom ou sa photo.'
+      );
+      shake();
+      return;
+    }
     const cleaned = sanitizePlayerName(newPlayerName);
     if (!cleaned) {
       shake();
@@ -338,6 +398,14 @@ export default function PlayersScreen({ navigation }) {
             photoUri: newPlayerPhoto,
           });
           setIsSavingProfile(false);
+          if (res.forbidden) {
+            setModalNotice(
+              res.error ||
+                'Ce profil est vérifié et protégé par son propriétaire.'
+            );
+            shake();
+            return;
+          }
           if (res.conflict) {
             setModalNotice(res.error || 'Un autre profil utilise déjà ce pseudo.');
             shake();
@@ -531,6 +599,82 @@ export default function PlayersScreen({ navigation }) {
         </View>
       </BroadcastHeader>
 
+      {/* BANDEAU COMPTE COUREUR (OPTIONNEL — GOOGLE / EMAIL OTP / INVITÉ) */}
+      {cloudEnabled && (
+        <View style={styles.accountBannerWrap}>
+          <View
+            style={[
+              styles.accountBanner,
+              linkedProfile
+                ? styles.accountBannerVerified
+                : authUser
+                  ? styles.accountBannerPending
+                  : null,
+            ]}
+          >
+            <TouchableOpacity
+              style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
+              onPress={openAccountModal}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+            >
+              <SectorBadge
+                type={linkedProfile ? 'finish' : 'sprint'}
+                size={22}
+                bgColor={linkedProfile ? COLORS.green : authUser ? COLORS.cyan : COLORS.surfaceElevated}
+                inkColor={linkedProfile || authUser ? COLORS.ink : COLORS.yellow}
+              />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    styles.accountBannerEyebrow,
+                    {
+                      color: linkedProfile
+                        ? COLORS.green
+                        : authUser
+                          ? COLORS.cyan
+                          : COLORS.textSecondary,
+                    },
+                  ]}
+                >
+                  {linkedProfile
+                    ? '✓ PROFIL VÉRIFIÉ'
+                    : authUser
+                      ? 'COMPTE CONNECTÉ'
+                      : 'MODE INVITÉ • COMPTE OPTIONNEL'}
+                </Text>
+                <Text style={styles.accountBannerSub} numberOfLines={1}>
+                  {linkedProfile
+                    ? linkedProfile.name
+                    : authUser
+                      ? 'Lie ou crée ton profil pour le protéger'
+                      : 'Protège ton profil avec Google ou code email'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+            {linkedProfile && !isLinkedProfileInStartlist ? (
+              <TouchableOpacity
+                style={styles.quickAddMeBtn}
+                onPress={handleAddLinkedProfile}
+                accessibilityRole="button"
+              >
+                <Text style={styles.quickAddMeText}>+ M'AJOUTER</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={styles.accountActionPill}
+                onPress={openAccountModal}
+                accessibilityRole="button"
+              >
+                <Text style={styles.accountActionPillText}>
+                  {linkedProfile ? 'GÉRER' : authUser ? 'LIER →' : 'COMPTE'}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
+
       {/* NOTIFICATION */}
       {feedbackMsg && (
         <View style={styles.noticeWrap}>
@@ -605,6 +749,8 @@ export default function PlayersScreen({ navigation }) {
             showsVerticalScrollIndicator={false}
             renderItem={({ item, index }) => {
               const dossard = String(index + 1).padStart(2, '0');
+              const remoteProf = item.profileId ? savedProfilesById.get(item.profileId) : null;
+              const verified = isProfileVerified(remoteProf);
               return (
                 <View style={[styles.playerCard, isWide && { flex: 1 }]}>
                   <TouchableOpacity
@@ -631,12 +777,23 @@ export default function PlayersScreen({ navigation }) {
                       </View>
                     )}
                     <View style={{ flex: 1 }}>
-                      <Text style={styles.playerName} numberOfLines={1}>
-                        {item.name}
-                      </Text>
+                      <View style={styles.playerNameRow}>
+                        <Text style={[styles.playerName, { flexShrink: 1 }]} numberOfLines={1}>
+                          {item.name}
+                        </Text>
+                        {verified && (
+                          <View style={styles.verifiedBadge}>
+                            <Text style={styles.verifiedBadgeText}>✓ PROFIL VÉRIFIÉ</Text>
+                          </View>
+                        )}
+                      </View>
                       <Text style={styles.playerSub}>
                         DOSSARD #{dossard}
-                        {item.profileId ? ' • PROFIL SYNC' : ' • ÉDITER'}
+                        {verified
+                          ? ' • PROTÉGÉ'
+                          : item.profileId
+                            ? ' • PROFIL SYNC'
+                            : ' • ÉDITER'}
                       </Text>
                     </View>
                   </TouchableOpacity>
@@ -810,6 +967,7 @@ export default function PlayersScreen({ navigation }) {
                         >
                           {filteredSavedProfiles.map((profile) => {
                             const selected = isProfileInStartlist(profile);
+                            const verified = isProfileVerified(profile);
                             return (
                               <TouchableOpacity
                                 key={profile.id}
@@ -835,11 +993,19 @@ export default function PlayersScreen({ navigation }) {
                                   </View>
                                 )}
                                 <View style={{ flex: 1 }}>
-                                  <Text style={styles.profileRowName} numberOfLines={1}>
-                                    {profile.name}
-                                  </Text>
+                                  <View style={styles.playerNameRow}>
+                                    <Text style={[styles.profileRowName, { flexShrink: 1 }]} numberOfLines={1}>
+                                      {profile.name}
+                                    </Text>
+                                    {verified && (
+                                      <View style={styles.verifiedBadge}>
+                                        <Text style={styles.verifiedBadgeText}>✓ PROFIL VÉRIFIÉ</Text>
+                                      </View>
+                                    )}
+                                  </View>
                                   <Text style={styles.profileRowMeta}>
                                     {profile.avatar_url ? 'AVEC PHOTO' : 'SANS PHOTO'}
+                                    {verified ? ' • PROTÉGÉ' : ''}
                                   </Text>
                                 </View>
                                 <View
@@ -886,7 +1052,7 @@ export default function PlayersScreen({ navigation }) {
 
                       <Text style={styles.inputLabel}>NOM / PSEUDO</Text>
                       <TextInput
-                        style={styles.input}
+                        style={[styles.input, isEditingProtectedProfile && { opacity: 0.6 }]}
                         placeholder="Ex: Michi_666"
                         placeholderTextColor={COLORS.textMuted}
                         value={newPlayerName}
@@ -895,10 +1061,20 @@ export default function PlayersScreen({ navigation }) {
                           setModalNotice(null);
                         }}
                         maxLength={MAX_NAME_LENGTH}
-                        autoFocus={modalMode === 'new'}
+                        autoFocus={modalMode === 'new' && !isEditingProtectedProfile}
+                        editable={!isEditingProtectedProfile && !isSavingProfile}
                         onSubmitEditing={handleSavePlayer}
                         returnKeyType="done"
                       />
+
+                      {isEditingProtectedProfile && (
+                        <View style={styles.protectedBanner}>
+                          <Text style={styles.protectedBannerEyebrow}>✓ PROFIL VÉRIFIÉ PROTÉGÉ</Text>
+                          <Text style={styles.protectedBannerText}>
+                            Ce profil appartient à un coureur authentifié. Tu peux le garder sur la grille de départ, mais seul son propriétaire peut modifier son nom ou sa photo.
+                          </Text>
+                        </View>
+                      )}
 
                       {/* DÉTECTION AUTOMATIQUE D'UN PROFIL EXISTANT */}
                       {matchedExistingProfile && (
@@ -917,7 +1093,11 @@ export default function PlayersScreen({ navigation }) {
                               </View>
                             )}
                             <View style={{ flex: 1 }}>
-                              <Text style={styles.matchEyebrow}>PROFIL DÉJÀ INSCRIT</Text>
+                              <Text style={styles.matchEyebrow}>
+                                {isProfileVerified(matchedExistingProfile)
+                                  ? '✓ PROFIL VÉRIFIÉ DÉJÀ INSCRIT'
+                                  : 'PROFIL DÉJÀ INSCRIT'}
+                              </Text>
                               <Text style={styles.matchName} numberOfLines={1}>
                                 {matchedExistingProfile.name}
                               </Text>
@@ -956,25 +1136,25 @@ export default function PlayersScreen({ navigation }) {
                         <View style={styles.photoButtons}>
                           {(Platform.OS !== 'web' || isTouchWeb) && (
                             <TouchableOpacity
-                              style={styles.photoBtn}
+                              style={[styles.photoBtn, isEditingProtectedProfile && { opacity: 0.45 }]}
                               onPress={pickPhoto}
-                              disabled={isSavingProfile}
+                              disabled={isSavingProfile || isEditingProtectedProfile}
                               accessibilityRole="button"
                             >
                               <Text style={styles.photoBtnText}>CAMÉRA</Text>
                             </TouchableOpacity>
                           )}
                           <TouchableOpacity
-                            style={styles.photoBtn}
+                            style={[styles.photoBtn, isEditingProtectedProfile && { opacity: 0.45 }]}
                             onPress={pickFromGallery}
-                            disabled={isSavingProfile}
+                            disabled={isSavingProfile || isEditingProtectedProfile}
                             accessibilityRole="button"
                           >
                             <Text style={styles.photoBtnText}>
                               {Platform.OS === 'web' && !isTouchWeb ? 'CHOISIR UNE PHOTO' : 'GALERIE'}
                             </Text>
                           </TouchableOpacity>
-                          {newPlayerPhoto && (
+                          {newPlayerPhoto && !isEditingProtectedProfile && (
                             <TouchableOpacity
                               style={[styles.photoBtn, { borderColor: COLORS.red }]}
                               onPress={() => setNewPlayerPhoto(null)}
@@ -1005,7 +1185,7 @@ export default function PlayersScreen({ navigation }) {
                                 : 'AJOUTER  →'
                           }
                           onPress={handleSavePlayer}
-                          disabled={isSavingProfile}
+                          disabled={isSavingProfile || isEditingProtectedProfile}
                           bgColor={COLORS.yellow}
                           style={{ flex: 1.3 }}
                         />
@@ -1652,5 +1832,113 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     marginBottom: 22,
+  },
+  accountBannerWrap: {
+    width: '100%',
+    maxWidth: LAYOUT.maxContentWidth,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 12,
+  },
+  accountBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    ...SHAPES.tile,
+  },
+  accountBannerVerified: {
+    borderColor: COLORS.green,
+    backgroundColor: '#0A1E13',
+  },
+  accountBannerPending: {
+    borderColor: COLORS.cyan,
+    backgroundColor: '#0C1E24',
+  },
+  accountBannerEyebrow: {
+    fontFamily: FONTS.pixel,
+    fontSize: 9,
+    letterSpacing: 0.9,
+  },
+  accountBannerSub: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  quickAddMeBtn: {
+    backgroundColor: COLORS.green,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    ...SHAPES.badge,
+  },
+  quickAddMeText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.ink,
+    fontSize: 10,
+    fontWeight: '900',
+    letterSpacing: 0.7,
+  },
+  accountActionPill: {
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.bgDeep,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    ...SHAPES.badge,
+  },
+  accountActionPillText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.yellow,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  playerNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  verifiedBadge: {
+    backgroundColor: '#0A2416',
+    borderWidth: 1,
+    borderColor: COLORS.green,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    ...SHAPES.badge,
+  },
+  verifiedBadgeText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.green,
+    fontSize: 8,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  protectedBanner: {
+    backgroundColor: '#0A2416',
+    borderWidth: 1,
+    borderColor: COLORS.green,
+    padding: 10,
+    marginBottom: 14,
+    gap: 3,
+    ...SHAPES.badge,
+  },
+  protectedBannerEyebrow: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.green,
+    fontSize: 8,
+    letterSpacing: 0.8,
+  },
+  protectedBannerText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textPrimary,
+    fontSize: 12,
+    lineHeight: 17,
   },
 });

@@ -4,12 +4,18 @@ import assert from 'node:assert/strict';
 import { STAGES } from '../src/data/StagesData.js';
 import {
   PIF_PAF_DURATION,
+  MAX_UNDO_STACK,
+  MAX_REVIVES_PER_PLAYER,
   createInitialRaceState,
   tickRaceState,
   pressPlayer,
   vomiPlayer,
   revivePlayer,
   completePifPafRanking,
+  canUndo,
+  undoLastAction,
+  areAllSurvivorsAtFinalLevel,
+  triggerEarlyPifPafRanking,
   getPositions,
   isRaceOver,
   areAllEliminated,
@@ -27,7 +33,9 @@ const mkPlayers = (count) =>
   }));
 
 test('Ravito triggers even in a 2-player game and never double-counts after vomi', () => {
-  let state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
+  let state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99, PIF_PAF_DURATION, {
+    ravitoEnabled: true,
+  });
   // Advance p1 to lvl 3 (ravito)
   state = pressPlayer(state, 'p1', stage).state;
   let res = pressPlayer(state, 'p1', stage);
@@ -60,8 +68,13 @@ test('Puncture triggers only once per player even after vomi', () => {
   assert.equal(state.ps[0].isPunctured, true);
   assert.equal(state.ps[0].puncturedOnce, true);
 
-  // Vomi back to 3, press back to 4 -> must NOT puncture a second time
+  // Vomi back to 3 -> puncture penalty MUST persist (cannot dodge X2 via vomi!)
   state = vomiPlayer(state, 'p1', stage).state;
+  assert.equal(state.ps[0].lvl, 3);
+  assert.equal(state.ps[0].isPunctured, true);
+  assert.equal(state.ps[0].puncturedOnce, true);
+
+  // Press back to 4 -> must NOT puncture a second time, and clears active puncture on advance
   res = pressPlayer(state, 'p1', stage);
   state = res.state;
   assert.equal(res.events.some((e) => e.type === 'PUNCTURE'), false);
@@ -178,4 +191,165 @@ test('Position ranking & time formatters work accurately', () => {
   assert.equal(map.p1, 2);
   assert.equal(formatTime(65), '1:05');
   assert.equal(formatGlobalTime(3665), '1h 01:05');
+});
+
+test('Ravito is muted by default (ravitoEnabled: false) and triggers when enabled', () => {
+  // Default: ravitoEnabled is false
+  let mutedState = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
+  assert.equal(mutedState.ravitoEnabled, false);
+
+  // Both players reach lvl 3 (ravito)
+  mutedState = pressPlayer(mutedState, 'p1', stage).state;
+  mutedState = pressPlayer(mutedState, 'p1', stage).state;
+  mutedState = pressPlayer(mutedState, 'p2', stage).state;
+  const mutedRes = pressPlayer(mutedState, 'p2', stage);
+  assert.equal(mutedRes.events.some((e) => e.type === 'RAVITO'), false);
+  assert.deepEqual(mutedRes.state.ravitoTriggered, {});
+
+  // Enabled: triggers normally
+  let enabledState = createInitialRaceState(
+    mkPlayers(2),
+    'la_soif',
+    stage,
+    () => 0.99,
+    PIF_PAF_DURATION,
+    { ravitoEnabled: true }
+  );
+  enabledState = pressPlayer(enabledState, 'p1', stage).state;
+  enabledState = pressPlayer(enabledState, 'p1', stage).state;
+  enabledState = pressPlayer(enabledState, 'p2', stage).state;
+  const enabledRes = pressPlayer(enabledState, 'p2', stage);
+  assert.equal(enabledRes.events.some((e) => e.type === 'RAVITO' && e.level === 3), true);
+});
+
+test('Undo stack is capped at 5, compact (no undoStack/photo), and restores actions including post-DOPÉ', () => {
+  const playersWithPhotos = [
+    { id: 'p1', name: 'Alice', photo: 'data:image/jpeg;base64,/9j/4AAQ' },
+    { id: 'p2', name: 'Bob', photo: null },
+  ];
+  let state = createInitialRaceState(playersWithPhotos, 'la_soif', stage, () => 0.99);
+  assert.equal(canUndo(state), false);
+  assert.equal(undoLastAction(state), state);
+
+  // Perform 7 presses (> MAX_UNDO_STACK = 5)
+  for (let i = 0; i < 7; i++) {
+    state = pressPlayer(state, 'p1', stage).state;
+  }
+  assert.equal(state.ps[0].lvl, 8);
+  assert.equal(state.undoStack.length, MAX_UNDO_STACK);
+  // Compactness: no recursive undoStack and no duplicated photo inside snapshots
+  for (const snap of state.undoStack) {
+    assert.equal('undoStack' in snap, false);
+    assert.equal('photo' in snap.ps[0], false);
+  }
+
+  // Undo restores level AND preserves player photo from current state
+  state = undoLastAction(state);
+  assert.equal(state.ps[0].lvl, 7);
+  assert.equal(state.ps[0].photo, 'data:image/jpeg;base64,/9j/4AAQ');
+  assert.equal(state.undoStack.length, 4);
+
+  // Advance p1 to finish post-PifPaf, then vomit to DOPÉ, then Undo back to finished + ranked
+  state = { ...state, isPifPafCompleted: true };
+  state = pressPlayer(state, 'p1', stage).state; // 8
+  state = pressPlayer(state, 'p1', stage).state; // 9
+  state = pressPlayer(state, 'p1', stage).state; // 10
+  state = pressPlayer(state, 'p1', stage).state; // finished
+  assert.equal(state.ps[0].f, true);
+  assert.deepEqual(state.ranking.map((r) => r.id), ['p1']);
+
+  state = vomiPlayer(state, 'p1', stage).state; // DOPÉ by miss-click
+  assert.equal(state.ps[0].dope, true);
+  assert.equal(state.ps[0].f, false);
+  assert.deepEqual(state.ranking, []);
+
+  state = undoLastAction(state); // Restore finished + ranked!
+  assert.equal(state.ps[0].dope, false);
+  assert.equal(state.ps[0].f, true);
+  assert.deepEqual(state.ranking.map((r) => r.id), ['p1']);
+  assert.equal(state.ps[0].photo, 'data:image/jpeg;base64,/9j/4AAQ');
+
+  // Undo of completePifPafRanking
+  let pifState = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
+  for (let i = 0; i < 9; i++) {
+    pifState = pressPlayer(pifState, 'p1', stage).state;
+    pifState = pressPlayer(pifState, 'p2', stage).state;
+  }
+  pifState = { ...pifState, st: 0, pifPafPendingRanking: true };
+  const afterPif = completePifPafRanking(pifState, [pifState.ps[1], pifState.ps[0]], stage).state;
+  assert.equal(afterPif.isPifPafCompleted, true);
+  assert.equal(afterPif.ranking.length, 2);
+  const undonePif = undoLastAction(afterPif);
+  assert.equal(undonePif.isPifPafCompleted, false);
+  assert.equal(undonePif.pifPafPendingRanking, true);
+  assert.deepEqual(undonePif.ranking, []);
+});
+
+test('areAllSurvivorsAtFinalLevel and triggerEarlyPifPafRanking work cleanly', () => {
+  let state = createInitialRaceState(mkPlayers(3), 'la_soif', stage, () => 0.99);
+  // Not in Pif Paf yet
+  assert.equal(areAllSurvivorsAtFinalLevel(state), false);
+
+  // p1 reaches final level -> Pif Paf starts, p2 and p3 still behind
+  for (let i = 0; i < 9; i++) state = pressPlayer(state, 'p1', stage).state;
+  assert.equal(state.spr, true);
+  assert.equal(areAllSurvivorsAtFinalLevel(state), false);
+
+  // p2 reaches final level, p3 goes DNF -> all remaining active survivors are at lvl 10!
+  for (let i = 0; i < 9; i++) state = pressPlayer(state, 'p2', stage).state;
+  state = {
+    ...state,
+    ps: state.ps.map((p) => (p.id === 'p3' ? { ...p, dnf: true, t: 0 } : p)),
+  };
+  assert.equal(areAllSurvivorsAtFinalLevel(state), true);
+
+  // Trigger early photo-finish
+  const early = triggerEarlyPifPafRanking(state);
+  assert.equal(early.st, 0);
+  assert.equal(early.pifPafPendingRanking, true);
+  // Once pending, helper returns false
+  assert.equal(areAllSurvivorsAtFinalLevel(early), false);
+});
+
+test('revivePlayer enforces max 1 revive per player and drops 1 level (floored at level 1)', () => {
+  let state = createInitialRaceState(mkPlayers(2), 'la_soif', stage, () => 0.99);
+  // Advance p1 to lvl 5
+  for (let i = 0; i < 4; i++) state = pressPlayer(state, 'p1', stage).state;
+  assert.equal(state.ps[0].lvl, 5);
+
+  // Force p1 DNF at lvl 5
+  state = {
+    ...state,
+    ps: state.ps.map((p) => (p.id === 'p1' ? { ...p, dnf: true, t: 0 } : p)),
+  };
+  state = revivePlayer(state, 'p1', stage);
+  assert.equal(state.ps[0].dnf, false);
+  assert.equal(state.ps[0].lvl, 4); // dropped 1 level
+  assert.equal(state.ps[0].t, stage.data[4].t);
+  assert.equal(state.ps[0].revivesUsed, MAX_REVIVES_PER_PLAYER);
+
+  // Undo revive restores DNF and revivesUsed = 0
+  const undoneRevive = undoLastAction(state);
+  assert.equal(undoneRevive.ps[0].dnf, true);
+  assert.equal(undoneRevive.ps[0].lvl, 5);
+  assert.equal(undoneRevive.ps[0].revivesUsed, 0);
+
+  // Second DNF on p1 after revive used -> refused!
+  state = {
+    ...state,
+    ps: state.ps.map((p) => (p.id === 'p1' ? { ...p, dnf: true, t: 0 } : p)),
+  };
+  const refused = revivePlayer(state, 'p1', stage);
+  assert.equal(refused, state);
+  assert.equal(refused.ps[0].dnf, true);
+
+  // Floor at level 1 when reviving a lvl 1 rider (p2)
+  let lvl1State = createInitialRaceState(mkPlayers(1), 'la_soif', stage, () => 0.99);
+  lvl1State = tickRaceState(lvl1State, 400, stage).state;
+  assert.equal(lvl1State.ps[0].dnf, true);
+  assert.equal(lvl1State.ps[0].lvl, 1);
+  lvl1State = revivePlayer(lvl1State, 'p1', stage);
+  assert.equal(lvl1State.ps[0].dnf, false);
+  assert.equal(lvl1State.ps[0].lvl, 1);
+  assert.equal(lvl1State.ps[0].revivesUsed, 1);
 });

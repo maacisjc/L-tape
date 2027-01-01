@@ -5,7 +5,6 @@ import {
   getStageLength,
   pressPlayer,
   vomiPlayer,
-  revivePlayer,
   getPositions,
   isRaceOver,
 } from './gameLogic.js';
@@ -177,20 +176,16 @@ export function applyAdminRaceCommand(
       let nextState = state;
 
       if (desired === 'active') {
-        if (target.dnf) {
-          nextState = revivePlayer(state, playerId, stage);
-        } else {
-          const nextPs = state.ps.map((p) =>
-            p.id === playerId
-              ? { ...p, dnf: false, dope: false, f: false, t: stageData[p.lvl]?.t ?? 300 }
-              : p
-          );
-          nextState = {
-            ...state,
-            ps: nextPs,
-            ranking: state.ranking.filter((r) => r.id !== playerId),
-          };
-        }
+        const nextPs = state.ps.map((p) =>
+          p.id === playerId
+            ? { ...p, dnf: false, dope: false, f: false, t: stageData[p.lvl]?.t ?? 300 }
+            : p
+        );
+        nextState = {
+          ...state,
+          ps: nextPs,
+          ranking: state.ranking.filter((r) => r.id !== playerId),
+        };
       } else if (desired === 'dnf') {
         const nextPs = state.ps.map((p) =>
           p.id === playerId ? { ...p, dnf: true, dope: false, f: false, t: 0, isPunctured: false } : p

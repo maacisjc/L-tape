@@ -14,6 +14,7 @@ import {
 import * as ImagePicker from 'expo-image-picker';
 import { pickWebPortraitFile, sanitizePickedImageUri } from '../../utils/imageSecurity';
 import { aggregateLeaderboard } from '../../utils/scoreboardLogic';
+import { isProfileVerified } from '../../utils/playerAuthLogic';
 import {
   adminCreateProfile,
   adminUpdateProfile,
@@ -239,11 +240,14 @@ export default function AdminProfilesTab({
                 )}
 
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                     <Text style={styles.profileName} numberOfLines={1}>
                       {prof.name}
                     </Text>
                     <MetaPill text={`#${prof.id}`} color={COLORS.textMuted} />
+                    {isProfileVerified(prof) && (
+                      <MetaPill text="✓ VÉRIFIÉ" color={COLORS.green} />
+                    )}
                   </View>
                   <Text style={styles.profileStats}>
                     {st

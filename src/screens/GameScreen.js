@@ -22,12 +22,17 @@ import Svg, { Polyline, Defs, LinearGradient, Stop, Path, Line, Rect } from 'rea
 import { STAGES } from '../data/StagesData';
 import {
   PIF_PAF_DURATION,
+  MAX_REVIVES_PER_PLAYER,
   createInitialRaceState,
   tickRaceState,
   pressPlayer,
   vomiPlayer,
   revivePlayer,
   completePifPafRanking,
+  canUndo,
+  undoLastAction,
+  areAllSurvivorsAtFinalLevel,
+  triggerEarlyPifPafRanking,
   getPositions,
   getPlayersAtPifPaf,
   isRaceOver,
@@ -97,7 +102,9 @@ export default function GameScreen({ route, navigation }) {
     if (restoredRace && restoredRace.stageKey === stageKey && Array.isArray(restoredRace.ps)) {
       return restoredRace;
     }
-    return createInitialRaceState(initP, stageKey, initialStage, undefined, initialPifPaf);
+    return createInitialRaceState(initP, stageKey, initialStage, undefined, initialPifPaf, {
+      ravitoEnabled: Boolean((initialGameSettings || DEFAULT_GAME_SETTINGS)?.ravito_enabled),
+    });
   });
 
   const raceRef = useRef(raceState);
@@ -110,11 +117,12 @@ export default function GameScreen({ route, navigation }) {
   const [paused, setPaused] = useState(false);
   const [ravitoLevel, setRavitoLevel] = useState(null);
   const [sprintAlertPlayer, setSprintAlertPlayer] = useState(null);
-  const [puncturePlayer, setPuncturePlayer] = useState(null);
+  const [punctureNotice, setPunctureNotice] = useState(null); // { id, name }
   const [showPifPafRanking, setShowPifPafRanking] = useState(false);
   const [pifPafRanking, setPifPafRanking] = useState([]);
   const [showQuitConfirm, setShowQuitConfirm] = useState(false);
   const [adminAnnouncement, setAdminAnnouncement] = useState(null); // { message, tone }
+  const punctureTimeoutRef = useRef(null);
 
   const pausedRef = useRef(paused);
   useEffect(() => {
@@ -139,12 +147,18 @@ export default function GameScreen({ route, navigation }) {
   useEffect(() => {
     let mounted = true;
     fetchGameSettings().then(({ settings }) => {
-      if (mounted && settings) setGameSettings(settings);
+      if (mounted && settings) {
+        setGameSettings(settings);
+        const nextRavito = Boolean(settings.ravito_enabled);
+        if (raceRef.current && raceRef.current.ravitoEnabled !== nextRavito) {
+          commitState({ ...raceRef.current, ravitoEnabled: nextRavito });
+        }
+      }
     });
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [commitState]);
 
   const allowExitRef = useRef(false);
   const isFocusedRef = useRef(isFocused);
@@ -161,6 +175,8 @@ export default function GameScreen({ route, navigation }) {
 
   const raceFinished = isRaceOver(raceState);
   const allEliminated = areAllEliminated(raceState);
+  const canUndoRace = canUndo(raceState);
+  const allSurvivorsAtFinalLevel = areAllSurvivorsAtFinalLevel(raceState);
 
   // Auto-pause dès qu'une modal est ouverte, l'écran n'est pas focus, ou la course est terminée
   const isEffectivelyPaused =
@@ -169,7 +185,6 @@ export default function GameScreen({ route, navigation }) {
     !isFocused ||
     ravitoLevel !== null ||
     sprintAlertPlayer !== null ||
-    puncturePlayer !== null ||
     showPifPafRanking ||
     showQuitConfirm ||
     raceFinished;
@@ -189,6 +204,7 @@ export default function GameScreen({ route, navigation }) {
   useEffect(() => {
     return () => {
       if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
+      if (punctureTimeoutRef.current) clearTimeout(punctureTimeoutRef.current);
     };
   }, []);
 
@@ -318,7 +334,12 @@ export default function GameScreen({ route, navigation }) {
             setSprintAlertPlayer(ev.player);
             break;
           case 'PUNCTURE':
-            setPuncturePlayer(ev.player);
+            if (punctureTimeoutRef.current) clearTimeout(punctureTimeoutRef.current);
+            setPunctureNotice({ id: ev.player.id, name: ev.player.name });
+            punctureTimeoutRef.current = setTimeout(() => {
+              setPunctureNotice(null);
+              punctureTimeoutRef.current = null;
+            }, 5000);
             break;
           case 'RAVITO':
             setRavitoLevel(ev.level);
@@ -532,10 +553,46 @@ export default function GameScreen({ route, navigation }) {
     [currentStage, commitState]
   );
 
+  const handleUndo = useCallback(() => {
+    if (effectivePausedRef.current || !canUndo(raceRef.current)) return;
+    if (navTimeoutRef.current) {
+      clearTimeout(navTimeoutRef.current);
+      navTimeoutRef.current = null;
+    }
+    const prev = undoLastAction(raceRef.current);
+    if (prev !== raceRef.current) {
+      commitState(prev);
+      if (!prev.pifPafPendingRanking) {
+        setShowPifPafRanking(false);
+        setPifPafRanking([]);
+      }
+      setPunctureNotice((curr) => {
+        if (!curr) return null;
+        const stillPunctured = prev.ps.some((p) => p.id === curr.id && p.isPunctured);
+        return stillPunctured ? curr : null;
+      });
+      lastSavedAtRef.current = Date.now();
+      saveActiveRace(prev);
+      pushLiveSnapshot(prev);
+    }
+  }, [commitState, pushLiveSnapshot]);
+
   const handleOpenPifPafModal = useCallback(() => {
     setPifPafRanking([]);
     setShowPifPafRanking(true);
   }, []);
+
+  const handleEarlyPifPaf = useCallback(() => {
+    const next = triggerEarlyPifPafRanking(raceRef.current);
+    if (next !== raceRef.current) {
+      commitState(next);
+      lastSavedAtRef.current = Date.now();
+      saveActiveRace(next);
+      pushLiveSnapshot(next);
+      setPifPafRanking([]);
+      setShowPifPafRanking(true);
+    }
+  }, [commitState, pushLiveSnapshot]);
 
   const handleValidatePifPaf = useCallback(() => {
     if (!currentStage) return;
@@ -573,14 +630,13 @@ export default function GameScreen({ route, navigation }) {
     navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
   };
 
-  // Raccourcis clavier natifs sur ordinateur (Espace/P = Pause, Échap = Fermer/Quitter, 1-9/0 = Coureur 1-10)
+  // Raccourcis clavier natifs sur ordinateur (Espace/P = Pause, Z = Annuler, Échap = Fermer/Quitter, 1-9/0 = Coureur 1-10)
   useKeyboardShortcuts(
     (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         if (ravitoLevel !== null) setRavitoLevel(null);
         else if (sprintAlertPlayer !== null) setSprintAlertPlayer(null);
-        else if (puncturePlayer !== null) setPuncturePlayer(null);
         else if (showPifPafRanking) {
           setShowPifPafRanking(false);
           setPifPafRanking([]);
@@ -593,7 +649,6 @@ export default function GameScreen({ route, navigation }) {
       const anyModalOpen =
         ravitoLevel !== null ||
         sprintAlertPlayer !== null ||
-        puncturePlayer !== null ||
         showPifPafRanking ||
         showQuitConfirm;
 
@@ -602,6 +657,12 @@ export default function GameScreen({ route, navigation }) {
       if (e.key === ' ' || e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setPaused((curr) => !curr);
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleUndo();
         return;
       }
 
@@ -790,7 +851,10 @@ export default function GameScreen({ route, navigation }) {
   const numColumns = Math.max(1, Math.min(ps.length || 1, maxCols));
   const headerAreaHeight =
     CH + 74 + Math.max(insets.top, 20) + (ranking.length > 0 ? 36 : 0) + (showDesktopHints ? 26 : 0);
-  const bannerHeight = (spr && st > 0) || pifPafPendingRanking || allEliminated ? 44 : 0;
+  const bannerHeight =
+    ((spr && st > 0) || pifPafPendingRanking || allEliminated ? 44 : 0) +
+    (allSurvivorsAtFinalLevel ? 44 : 0) +
+    (punctureNotice ? 40 : 0);
   const availableGridHeight = Math.max(180, SH - headerAreaHeight - bannerHeight - insets.bottom);
   const rows = Math.max(1, Math.ceil(ps.length / numColumns));
   const idealCardHeight = Math.floor(availableGridHeight / rows) - 10;
@@ -926,13 +990,19 @@ export default function GameScreen({ route, navigation }) {
           {/* Bloc central : chrono ou bouton Revivre */}
           <View style={s.centerBlock}>
             {item.dnf ? (
-              <TouchableOpacity
-                style={s.reviveBtn}
-                onPress={() => handleRevive(item.id)}
-                disabled={isEffectivelyPaused}
-              >
-                <Text style={s.reviveText}>REVIVRE</Text>
-              </TouchableOpacity>
+              (item.revivesUsed || 0) < MAX_REVIVES_PER_PLAYER ? (
+                <TouchableOpacity
+                  style={s.reviveBtn}
+                  onPress={() => handleRevive(item.id)}
+                  disabled={isEffectivelyPaused}
+                >
+                  <Text style={s.reviveText}>
+                    {compact ? 'REVIVRE -1' : 'REVIVRE (-1 LVL)'}
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <Text style={s.eliminatedText}>ÉLIMINÉ</Text>
+              )
             ) : (
               <Animated.Text
                 style={[
@@ -1025,6 +1095,18 @@ export default function GameScreen({ route, navigation }) {
             </View>
 
             <View style={s.headerRight}>
+              <TouchableOpacity
+                style={[
+                  s.undoBtn,
+                  (!canUndoRace || isEffectivelyPaused) && s.undoBtnDisabled,
+                ]}
+                onPress={handleUndo}
+                disabled={!canUndoRace || isEffectivelyPaused}
+                accessibilityRole="button"
+                accessibilityLabel="Annuler la dernière action"
+              >
+                <Text style={s.undoBtnText}>↶ ANNULER</Text>
+              </TouchableOpacity>
               <TouchableOpacity
                 style={[s.iconSquareBtn, paused && { borderColor: COLORS.yellow, backgroundColor: COLORS.yellow }]}
                 onPress={() => setPaused((p) => !p)}
@@ -1208,6 +1290,29 @@ export default function GameScreen({ route, navigation }) {
           </View>
         ) : null}
 
+        {/* BANDEAU TEMPORAIRE NON-BLOQUANT DE CREVAISON */}
+        {punctureNotice ? (
+          <View style={s.punctureBanner}>
+            <Text style={s.punctureBannerText} numberOfLines={2}>
+              🔧  CREVAISON • {punctureNotice.name} — BOIRE X2 SUR CE NIVEAU !
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                if (punctureTimeoutRef.current) {
+                  clearTimeout(punctureTimeoutRef.current);
+                  punctureTimeoutRef.current = null;
+                }
+                setPunctureNotice(null);
+              }}
+              style={s.punctureBannerDismiss}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer l'alerte crevaison"
+            >
+              <Text style={{ color: COLORS.ink, fontWeight: '900', fontSize: 13 }}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
         {/* BARRE PIF PAF OU BOUTON DE RÉOUVERTURE */}
         {spr && st > 0 && (
           <View
@@ -1220,6 +1325,20 @@ export default function GameScreen({ route, navigation }) {
               ⏱  PIF PAF EN COURS  •  {formatTime(st)}
             </Text>
           </View>
+        )}
+
+        {allSurvivorsAtFinalLevel && (
+          <TouchableOpacity
+            style={s.earlyPifPafBtn}
+            onPress={handleEarlyPifPaf}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Tout le monde est là, lancer la photo-finish"
+          >
+            <Text style={s.earlyPifPafBtnText}>
+              🏁  TOUT LE MONDE EST LÀ • LANCER PHOTO-FINISH
+            </Text>
+          </TouchableOpacity>
         )}
 
         {pifPafPendingRanking && !showPifPafRanking && (
@@ -1266,7 +1385,7 @@ export default function GameScreen({ route, navigation }) {
         {showDesktopHints && (
           <View style={s.desktopHintBar}>
             <Text style={s.desktopHintText}>
-              RACCOURCIS : [ESPACE / P] PAUSE  •  [1–9 / 0] VALIDER COUREUR  •  [ÉCHAP] QUITTER
+              RACCOURCIS : [ESPACE / P] PAUSE  •  [Z] ANNULER  •  [1–9 / 0] VALIDER COUREUR  •  [ÉCHAP] QUITTER
             </Text>
           </View>
         )}
@@ -1379,35 +1498,6 @@ export default function GameScreen({ route, navigation }) {
                 label="C'EST PARTI  →"
                 onPress={() => setSprintAlertPlayer(null)}
                 bgColor={COLORS.red}
-                style={{ width: '100%' }}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* MODAL CREVAISON */}
-      <Modal
-        visible={puncturePlayer !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setPuncturePlayer(null)}
-      >
-        <View style={s.mBg}>
-          <View style={[s.modalShell, { borderColor: COLORS.orange }]}>
-            <View style={[s.modalBanner, { backgroundColor: COLORS.orange }]}>
-              <Text style={[s.modalBannerText, { color: COLORS.ink }]}>INCIDENT MÉCANIQUE</Text>
-              <SectorBadge type="bolt" size={22} bgColor={COLORS.ink} inkColor={COLORS.orange} />
-            </View>
-            <CobbleRibbon color={COLORS.orange} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={400} />
-            <View style={s.modalInner}>
-              <Text style={[s.mT, { color: COLORS.orange }]}>CREVAISON !</Text>
-              <Text style={s.mHighlight}>{puncturePlayer?.name}</Text>
-              <Text style={s.mSub}>Pénalité sur ce secteur : tu dois boire X2 sur ce niveau !</Text>
-              <FlandersButton
-                label="ON Y VA  →"
-                onPress={() => setPuncturePlayer(null)}
-                bgColor={COLORS.orange}
                 style={{ width: '100%' }}
               />
             </View>
@@ -1648,8 +1738,28 @@ const s = StyleSheet.create({
     letterSpacing: 0.4,
     textTransform: 'uppercase',
   },
-  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   pauseIcon: { color: COLORS.yellow, fontSize: 13, fontWeight: '800' },
+  undoBtn: {
+    height: 34,
+    paddingHorizontal: 9,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  undoBtnDisabled: {
+    opacity: 0.35,
+  },
+  undoBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
 
   globalTimerBox: {
     backgroundColor: COLORS.surface,
@@ -1847,6 +1957,54 @@ const s = StyleSheet.create({
     color: COLORS.ink,
     fontWeight: '800',
     fontSize: 10,
+    letterSpacing: 0.8,
+  },
+  eliminatedText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontWeight: '800',
+    fontSize: 11,
+    letterSpacing: 1.2,
+  },
+  punctureBanner: {
+    width: '100%',
+    backgroundColor: COLORS.orange,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    gap: 10,
+  },
+  punctureBannerText: {
+    flex: 1,
+    fontFamily: FONTS.display,
+    color: COLORS.ink,
+    fontSize: 12,
+    fontWeight: '900',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  punctureBannerDismiss: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  earlyPifPafBtn: {
+    width: '100%',
+    backgroundColor: COLORS.yellow,
+    paddingVertical: 9,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: COLORS.ink,
+  },
+  earlyPifPafBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.ink,
+    fontWeight: '900',
+    fontSize: 12,
     letterSpacing: 0.8,
   },
 

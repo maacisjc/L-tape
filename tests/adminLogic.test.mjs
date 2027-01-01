@@ -34,10 +34,28 @@ test('normalizeGameSettings clamps values and sanitizes stage_overrides', () => 
 
   assert.equal(settings.points_by_rank[1], 25);
   assert.equal(settings.pif_paf_duration, 3600);
+  assert.equal(settings.ravito_enabled, false);
   assert.equal(settings.global_banner_text, 'SOIRÉE FINALE');
   assert.equal(settings.global_banner_color, '#F7E300');
   assert.equal(settings.stage_overrides.la_soif.timerMultiplier, 0.5);
   assert.equal(settings.stage_overrides.unknown_stage, undefined);
+
+  // ravito_enabled boolean coercion & fallback from stage_overrides._flags without leaking
+  const fromFlags = normalizeGameSettings({
+    stage_overrides: {
+      la_soif: { title: 'Test' },
+      _flags: { ravito_enabled: true },
+    },
+  });
+  assert.equal(fromFlags.ravito_enabled, true);
+  assert.equal(fromFlags.stage_overrides._flags, undefined);
+
+  const explicitOverride = normalizeGameSettings({
+    ravito_enabled: false,
+    stage_overrides: { _flags: { ravito_enabled: true } },
+  });
+  assert.equal(explicitOverride.ravito_enabled, false);
+  assert.equal(normalizeGameSettings(null).ravito_enabled, false);
 
   assert.equal(computeResultPoints({ status: 'finished', rank: 1 }, settings.points_by_rank), 25);
   assert.equal(computeResultPoints({ status: 'finished', rank: 8 }, settings.points_by_rank), 2);
@@ -107,7 +125,11 @@ test('applyAdminRaceCommand handles pause, resume, rider adjustments, puncture, 
   state = res.state;
   assert.equal(state.ps[1].isPunctured, false);
 
-  // DNF then revive via SET_PLAYER_STATUS
+  // DNF then revive via SET_PLAYER_STATUS (unlimited even if revivesUsed === 1, keeps level)
+  state = {
+    ...state,
+    ps: state.ps.map((p) => (p.id === 'p3' ? { ...p, lvl: 4, revivesUsed: 1 } : p)),
+  };
   res = applyAdminRaceCommand(state, { command_type: 'SET_PLAYER_STATUS', payload: { playerId: 'p3', status: 'dnf' } }, stage);
   state = res.state;
   assert.equal(state.ps[2].dnf, true);
@@ -115,6 +137,10 @@ test('applyAdminRaceCommand handles pause, resume, rider adjustments, puncture, 
   res = applyAdminRaceCommand(state, { command_type: 'SET_PLAYER_STATUS', payload: { playerId: 'p3', status: 'active' } }, stage);
   state = res.state;
   assert.equal(state.ps[2].dnf, false);
+  assert.equal(state.ps[2].lvl, 4);
+
+  // Restore p3 to lvl 1 for the remaining Force Finish assertion
+  state = applyAdminRaceCommand(state, { command_type: 'SET_PLAYER_LEVEL', payload: { playerId: 'p3', level: 1 } }, stage).state;
 
   // Trigger Ravito & Announcement
   res = applyAdminRaceCommand(state, { command_type: 'TRIGGER_RAVITO', payload: { level: 3 } }, stage);

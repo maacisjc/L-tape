@@ -227,6 +227,10 @@ export async function adminUpdateGameSettings(nextSettings) {
   }
   try {
     const clean = normalizeGameSettings(nextSettings);
+    const stageOverridesPayload = {
+      ...clean.stage_overrides,
+      _flags: { ravito_enabled: clean.ravito_enabled },
+    };
     const { data: userData } = await supabase.auth.getUser();
     const { data, error } = await supabase
       .from('game_settings')
@@ -238,7 +242,7 @@ export async function adminUpdateGameSettings(nextSettings) {
         global_banner_active: clean.global_banner_active,
         maintenance_mode: clean.maintenance_mode,
         maintenance_message: clean.maintenance_message || null,
-        stage_overrides: clean.stage_overrides,
+        stage_overrides: stageOverridesPayload,
         updated_by: userData?.user?.id || null,
       })
       .eq('id', 1)
@@ -254,6 +258,7 @@ export async function adminUpdateGameSettings(nextSettings) {
     }
     await logAdminAction('update_settings', 'settings', '1', {
       pif_paf_duration: updated.pif_paf_duration,
+      ravito_enabled: updated.ravito_enabled,
       banner_active: updated.global_banner_active,
       maintenance_mode: updated.maintenance_mode,
     });
@@ -312,6 +317,7 @@ function serializeCompactLiveState(raceState) {
     stageKey: raceState.stageKey,
     stageLength: raceState.stageLength,
     pifPafDuration: raceState.pifPafDuration || 600,
+    ravitoEnabled: Boolean(raceState.ravitoEnabled),
     globalTimer: raceState.globalTimer || 0,
     spr: Boolean(raceState.spr),
     st: raceState.st ?? 600,
@@ -339,6 +345,7 @@ function serializeCompactLiveState(raceState) {
       dope: Boolean(p.dope),
       isPunctured: Boolean(p.isPunctured),
       puncturedOnce: Boolean(p.puncturedOnce),
+      revivesUsed: Number(p.revivesUsed || 0),
     })),
   };
 }
@@ -756,7 +763,7 @@ export async function adminCreateProfile({ name, photoUri = null }) {
     const { data, error } = await supabase
       .from('profiles')
       .insert({ name: cleaned, avatar_url: avatarUrl })
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
       .single();
     if (error) {
       if (error.code === '23505') return { profile: null, error: 'Ce nom de coureur existe déjà.' };
@@ -792,7 +799,7 @@ export async function adminUpdateProfile({ profileId, name, photoUri, clearAvata
       .from('profiles')
       .update({ name: cleaned, avatar_url: avatarUrl })
       .eq('id', safeId)
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
       .single();
     if (error) {
       if (error.code === '23505') return { profile: null, error: 'Un autre coureur utilise déjà ce nom.' };

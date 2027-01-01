@@ -274,6 +274,45 @@ export default function AdminSettingsTab({
           </View>
         </View>
 
+        <View
+          style={{
+            marginTop: 12,
+            paddingTop: 12,
+            borderTopWidth: 1,
+            borderTopColor: COLORS.border,
+            gap: 6,
+          }}
+        >
+          <View style={styles.sectionHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.fieldLabel}>ACTIVER LES RAVITOS (MINI-JEUX)</Text>
+              <Text style={styles.helperText}>
+                En pause par défaut en attendant une future refonte avec impact mécanique.
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[
+                styles.togglePill,
+                draft.ravito_enabled
+                  ? { backgroundColor: COLORS.green, borderColor: COLORS.green }
+                  : { borderColor: COLORS.borderStrong },
+              ]}
+              onPress={() => setDraft((c) => ({ ...c, ravito_enabled: !c.ravito_enabled }))}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: Boolean(draft.ravito_enabled) }}
+            >
+              <Text
+                style={[
+                  styles.togglePillText,
+                  { color: draft.ravito_enabled ? COLORS.ink : COLORS.textSecondary },
+                ]}
+              >
+                {draft.ravito_enabled ? '● ACTIFS' : '○ EN PAUSE'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
         <TouchableOpacity
           style={styles.recalcBtn}
           onPress={() => setRecalcModalOpen(true)}

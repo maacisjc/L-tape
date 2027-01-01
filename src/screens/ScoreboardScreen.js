@@ -22,6 +22,7 @@ import {
   formatRaceDate,
 } from '../utils/scoreboardLogic';
 import { fetchScoreboardData } from '../utils/supabaseService';
+import { isProfileVerified } from '../utils/playerAuthLogic';
 import { DEFAULT_GAME_SETTINGS, formatPointsScaleLegend } from '../utils/gameConfig';
 import { fetchGameSettings } from '../utils/adminService';
 import { useKeyboardShortcuts } from '../utils/useKeyboardShortcuts';
@@ -351,9 +352,16 @@ export default function ScoreboardScreen({ navigation, route }) {
                       )}
 
                       <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text style={styles.riderName} numberOfLines={1}>
-                          {rider.name}
-                        </Text>
+                        <View style={styles.riderNameRow}>
+                          <Text style={[styles.riderName, { flexShrink: 1 }]} numberOfLines={1}>
+                            {rider.name}
+                          </Text>
+                          {isProfileVerified(rider.profileId ? profileById.get(rider.profileId) : null) && (
+                            <View style={styles.verifiedBadge}>
+                              <Text style={styles.verifiedBadgeText}>✓ PROFIL VÉRIFIÉ</Text>
+                            </View>
+                          )}
+                        </View>
                         <View style={styles.riderStatsInline}>
                           <Text style={styles.riderStatChip}>
                             🏆 {rider.wins}V
@@ -615,9 +623,18 @@ export default function ScoreboardScreen({ navigation, route }) {
                     )}
                     <View style={{ flex: 1 }}>
                       <Text style={styles.modalEyebrow}>FICHE COUREUR</Text>
-                      <Text style={styles.modalTitle} numberOfLines={1}>
-                        {selectedRider.name}
-                      </Text>
+                      <View style={styles.riderNameRow}>
+                        <Text style={[styles.modalTitle, { flexShrink: 1 }]} numberOfLines={1}>
+                          {selectedRider.name}
+                        </Text>
+                        {isProfileVerified(
+                          selectedRider.profileId ? profileById.get(selectedRider.profileId) : null
+                        ) && (
+                          <View style={styles.verifiedBadge}>
+                            <Text style={styles.verifiedBadgeText}>✓ PROFIL VÉRIFIÉ</Text>
+                          </View>
+                        )}
+                      </View>
                       <MetaPill
                         text={`${selectedRider.points} POINTS • ${selectedRider.wins} VICTOIRE${selectedRider.wins > 1 ? 'S' : ''}`}
                         color={COLORS.yellow}
@@ -858,6 +875,27 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     textTransform: 'uppercase',
     letterSpacing: 0.3,
+  },
+  riderNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  verifiedBadge: {
+    backgroundColor: '#0A2416',
+    borderWidth: 1,
+    borderColor: COLORS.green,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    ...SHAPES.badge,
+  },
+  verifiedBadgeText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.green,
+    fontSize: 8,
+    fontWeight: '800',
+    letterSpacing: 0.6,
   },
   riderStatsInline: {
     flexDirection: 'row',

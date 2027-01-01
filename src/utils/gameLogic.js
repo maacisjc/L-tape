@@ -2,6 +2,75 @@
 import { secureRandom, generateSecureId } from './security.js';
 
 export const PIF_PAF_DURATION = 600; // 10 minutes en secondes
+export const MAX_UNDO_STACK = 5;
+export const MAX_REVIVES_PER_PLAYER = 1;
+
+function cloneRavitoVisited(map) {
+  const out = {};
+  if (map && typeof map === 'object') {
+    for (const [key, list] of Object.entries(map)) {
+      out[key] = Array.isArray(list) ? [...list] : [];
+    }
+  }
+  return out;
+}
+
+function createUndoSnapshot(state) {
+  return {
+    ps: (state.ps || []).map(({ photo: _photo, ...rest }) => ({ ...rest })),
+    rankingIds: (state.ranking || []).map((r) => r.id),
+    spr: Boolean(state.spr),
+    st: state.st,
+    sprintActivatorId: state.sprintActivatorId ?? null,
+    isPifPafCompleted: Boolean(state.isPifPafCompleted),
+    pifPafPendingRanking: Boolean(state.pifPafPendingRanking),
+    ravitoVisited: cloneRavitoVisited(state.ravitoVisited),
+    ravitoTriggered: { ...(state.ravitoTriggered || {}) },
+  };
+}
+
+function pushUndoSnapshot(state) {
+  const prevStack = Array.isArray(state?.undoStack) ? state.undoStack : [];
+  const nextStack = [...prevStack, createUndoSnapshot(state)];
+  return nextStack.length > MAX_UNDO_STACK
+    ? nextStack.slice(nextStack.length - MAX_UNDO_STACK)
+    : nextStack;
+}
+
+export function canUndo(state) {
+  return Array.isArray(state?.undoStack) && state.undoStack.length > 0;
+}
+
+export function undoLastAction(state) {
+  if (!canUndo(state)) return state;
+  const stack = state.undoStack;
+  const snapshot = stack[stack.length - 1];
+  const nextStack = stack.slice(0, -1);
+
+  const photoById = new Map((state.ps || []).map((p) => [p.id, p.photo ?? null]));
+  const restoredPs = (snapshot.ps || []).map((p) => ({
+    ...p,
+    photo: photoById.has(p.id) ? photoById.get(p.id) : null,
+  }));
+  const playerById = new Map(restoredPs.map((p) => [p.id, p]));
+  const restoredRanking = (snapshot.rankingIds || [])
+    .map((id) => playerById.get(id))
+    .filter(Boolean);
+
+  return {
+    ...state,
+    ps: restoredPs,
+    ranking: restoredRanking,
+    spr: Boolean(snapshot.spr),
+    st: snapshot.st,
+    sprintActivatorId: snapshot.sprintActivatorId ?? null,
+    isPifPafCompleted: Boolean(snapshot.isPifPafCompleted),
+    pifPafPendingRanking: Boolean(snapshot.pifPafPendingRanking),
+    ravitoVisited: cloneRavitoVisited(snapshot.ravitoVisited),
+    ravitoTriggered: { ...(snapshot.ravitoTriggered || {}) },
+    undoStack: nextStack,
+  };
+}
 
 export function getStageLength(stage) {
   const keys = Object.keys(stage?.heights || {});
@@ -13,7 +82,8 @@ export function createInitialRaceState(
   stageKey,
   stage,
   randomFn = secureRandom,
-  pifPafDuration = PIF_PAF_DURATION
+  pifPafDuration = PIF_PAF_DURATION,
+  { ravitoEnabled = false } = {}
 ) {
   const stageData = stage?.data || {};
   const stageLength = getStageLength(stage);
@@ -31,6 +101,7 @@ export function createInitialRaceState(
     dope: false,
     isPunctured: false,
     puncturedOnce: false,
+    revivesUsed: 0,
     punctureLvl: Math.floor(randomFn() * (maxPuncture - minPuncture + 1)) + minPuncture,
   }));
 
@@ -39,6 +110,7 @@ export function createInitialRaceState(
     stageKey,
     stageLength,
     pifPafDuration: safePifPaf,
+    ravitoEnabled: Boolean(ravitoEnabled),
     globalTimer: 0,
     ps,
     spr: false,
@@ -49,6 +121,7 @@ export function createInitialRaceState(
     ravitoVisited: {},
     ravitoTriggered: {},
     ranking: [],
+    undoStack: [],
   };
 }
 
@@ -69,6 +142,26 @@ export function getPlayersAtPifPaf(state) {
   return state.ps.filter(
     (p) => p.lvl === state.stageLength && !p.dnf && !p.dope && !p.f
   );
+}
+
+export function areAllSurvivorsAtFinalLevel(state) {
+  if (!state || !state.spr || !(state.st > 0) || state.pifPafPendingRanking) {
+    return false;
+  }
+  const activeSurvivors = (state.ps || []).filter((p) => !p.dnf && !p.dope && !p.f);
+  return (
+    activeSurvivors.length > 0 &&
+    activeSurvivors.every((p) => p.lvl === state.stageLength)
+  );
+}
+
+export function triggerEarlyPifPafRanking(state) {
+  if (!areAllSurvivorsAtFinalLevel(state)) return state;
+  return {
+    ...state,
+    st: 0,
+    pifPafPendingRanking: true,
+  };
 }
 
 function appendUniqueRanking(prevRanking, playersToAdd) {
@@ -166,6 +259,7 @@ export function pressPlayer(state, playerId, stage) {
       ...state,
       ps: nextPs,
       ranking: nextRanking,
+      undoStack: pushUndoSnapshot(state),
     };
 
     events.push({
@@ -209,6 +303,7 @@ export function pressPlayer(state, playerId, stage) {
         st: nextSt,
         sprintActivatorId: nextActivator,
         pifPafPendingRanking: nextPending,
+        undoStack: pushUndoSnapshot(state),
       },
       events,
     };
@@ -231,7 +326,7 @@ export function pressPlayer(state, playerId, stage) {
   let nextRavitoVisited = state.ravitoVisited;
   let nextRavitoTriggered = state.ravitoTriggered;
 
-  if (stageData[n]?.r) {
+  if (state.ravitoEnabled && stageData[n]?.r) {
     const prevList = state.ravitoVisited[n] || [];
     const nextList = prevList.includes(playerId) ? prevList : [...prevList, playerId];
     nextRavitoVisited = { ...state.ravitoVisited, [n]: nextList };
@@ -251,6 +346,7 @@ export function pressPlayer(state, playerId, stage) {
       ps: nextPs,
       ravitoVisited: nextRavitoVisited,
       ravitoTriggered: nextRavitoTriggered,
+      undoStack: pushUndoSnapshot(state),
     },
     events,
   };
@@ -283,6 +379,7 @@ export function vomiPlayer(state, playerId, stage) {
       ...state,
       ps: nextPs,
       ranking: nextRanking,
+      undoStack: pushUndoSnapshot(state),
     };
 
     if (!wasOver && isRaceOver(nextState)) {
@@ -291,7 +388,7 @@ export function vomiPlayer(state, playerId, stage) {
     return { state: nextState, events };
   }
 
-  // Cas 2 : En course, recule d'un niveau si lvl > 1
+  // Cas 2 : En course, recule d'un niveau si lvl > 1 (la crevaison éventuelle persiste !)
   if (p.lvl <= 1) {
     return { state, events: [] };
   }
@@ -299,7 +396,7 @@ export function vomiPlayer(state, playerId, stage) {
   const prevLvl = p.lvl - 1;
   const nextPs = state.ps.map((x) =>
     x.id === playerId
-      ? { ...x, lvl: prevLvl, t: stageData[prevLvl]?.t ?? 300, isPunctured: false }
+      ? { ...x, lvl: prevLvl, t: stageData[prevLvl]?.t ?? 300 }
       : x
   );
 
@@ -331,6 +428,7 @@ export function vomiPlayer(state, playerId, stage) {
       st: nextSt,
       sprintActivatorId: nextActivator,
       pifPafPendingRanking: nextPending,
+      undoStack: pushUndoSnapshot(state),
     },
     events,
   };
@@ -341,11 +439,25 @@ export function revivePlayer(state, playerId, stage) {
   const p = state.ps.find((x) => x.id === playerId);
   if (!p || !p.dnf) return state;
 
+  const revivesUsed = Number(p.revivesUsed || 0);
+  if (revivesUsed >= MAX_REVIVES_PER_PLAYER) return state;
+
+  const prevLvl = Math.max(1, p.lvl - 1);
+
   return {
     ...state,
     ps: state.ps.map((x) =>
-      x.id === playerId ? { ...x, dnf: false, t: stageData[x.lvl]?.t ?? 300 } : x
+      x.id === playerId
+        ? {
+            ...x,
+            dnf: false,
+            lvl: prevLvl,
+            t: stageData[prevLvl]?.t ?? 300,
+            revivesUsed: revivesUsed + 1,
+          }
+        : x
     ),
+    undoStack: pushUndoSnapshot(state),
   };
 }
 
@@ -375,6 +487,7 @@ export function completePifPafRanking(state, orderedPlayers, stage) {
     sprintActivatorId: null,
     pifPafPendingRanking: false,
     isPifPafCompleted: true,
+    undoStack: pushUndoSnapshot(state),
   };
 
   return {

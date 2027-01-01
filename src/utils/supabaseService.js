@@ -15,6 +15,7 @@ import {
   buildRaceResultRows,
   normalizeProfileName,
 } from './scoreboardLogic';
+import { canUserEditProfile } from './playerAuthLogic';
 import { saveCachedProfiles, loadCachedProfiles } from './storage';
 
 const DATA_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/;
@@ -148,7 +149,7 @@ export async function fetchProfiles() {
   try {
     const { data, error } = await supabase
       .from('profiles')
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
       .order('updated_at', { ascending: false })
       .order('name', { ascending: true });
 
@@ -159,6 +160,7 @@ export async function fetchProfiles() {
       name: sanitizePlayerName(p.name) || 'Coureur',
       normalized_name: p.normalized_name || normalizeProfileName(p.name),
       avatar_url: sanitizePhotoUri(p.avatar_url),
+      user_id: p.user_id || null,
       created_at: p.created_at,
       updated_at: p.updated_at,
     }));
@@ -192,7 +194,7 @@ export async function createProfile({ name, photoUri }) {
     const normalized = normalizeProfileName(cleaned);
     const { data: existing, error: lookupError } = await supabase
       .from('profiles')
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
       .eq('normalized_name', normalized)
       .maybeSingle();
 
@@ -204,6 +206,7 @@ export async function createProfile({ name, photoUri }) {
         existingProfile: {
           ...existing,
           avatar_url: sanitizePhotoUri(existing.avatar_url),
+          user_id: existing.user_id || null,
         },
         error: null,
       };
@@ -217,20 +220,26 @@ export async function createProfile({ name, photoUri }) {
         name: cleaned,
         avatar_url: avatarUrl,
       })
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
       .single();
 
     if (error) {
       if (error.code === '23505') {
         const { data: collided } = await supabase
           .from('profiles')
-          .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+          .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
           .eq('normalized_name', normalized)
           .maybeSingle();
         return {
           profile: null,
           conflict: true,
-          existingProfile: collided || null,
+          existingProfile: collided
+            ? {
+                ...collided,
+                avatar_url: sanitizePhotoUri(collided.avatar_url),
+                user_id: collided.user_id || null,
+              }
+            : null,
           error: null,
         };
       }
@@ -241,6 +250,7 @@ export async function createProfile({ name, photoUri }) {
       profile: {
         ...data,
         avatar_url: sanitizePhotoUri(data.avatar_url),
+        user_id: data.user_id || null,
       },
       conflict: false,
       error: null,
@@ -278,8 +288,8 @@ export async function updateProfile({ profileId, name, photoUri }) {
         avatar_url: avatarUrl,
       })
       .eq('id', safeId)
-      .select('id, name, normalized_name, avatar_url, created_at, updated_at')
-      .single();
+      .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
+      .maybeSingle();
 
     if (error) {
       if (error.code === '23505') {
@@ -289,15 +299,32 @@ export async function updateProfile({ profileId, name, photoUri }) {
           error: 'Un autre coureur utilise déjà ce nom.',
         };
       }
+      if (error.code === '42501') {
+        return {
+          profile: null,
+          forbidden: true,
+          error: 'Ce profil est vérifié et protégé par son propriétaire.',
+        };
+      }
       throw error;
+    }
+
+    if (!data) {
+      return {
+        profile: null,
+        forbidden: true,
+        error: 'Ce profil est vérifié et protégé par son propriétaire.',
+      };
     }
 
     return {
       profile: {
         ...data,
         avatar_url: sanitizePhotoUri(data.avatar_url),
+        user_id: data.user_id || null,
       },
       conflict: false,
+      forbidden: false,
       error: null,
     };
   } catch (err) {
@@ -365,10 +392,22 @@ export async function saveCompletedRace({
       return { saved: true, alreadySaved: true, raceId: existingRace.id, error: null };
     }
 
-    // 2. Load existing profiles to link/match any rider without a profileId
+    // 2. Determine active Auth session (optional) to respect verified-profile ownership
+    let currentUserId = null;
+    let isAdmin = false;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const activeUser = sessionData?.session?.user || null;
+      currentUserId = activeUser?.id || null;
+      isAdmin = activeUser?.app_metadata?.role === 'admin';
+    } catch {
+      // Guest fallback
+    }
+
+    // 3. Load existing profiles to link/match any rider without a profileId
     const { data: existingProfiles, error: profError } = await supabase
       .from('profiles')
-      .select('id, name, normalized_name, avatar_url');
+      .select('id, name, normalized_name, avatar_url, user_id');
 
     if (profError) throw profError;
 
@@ -399,7 +438,7 @@ export async function saveCompletedRace({
             name: row.playerName,
             avatar_url: uploadedUrl,
           })
-          .select('id, name, normalized_name, avatar_url')
+          .select('id, name, normalized_name, avatar_url, user_id')
           .single();
 
         if (!createErr && created) {
@@ -409,7 +448,7 @@ export async function saveCompletedRace({
         } else if (createErr?.code === '23505') {
           const { data: refetched } = await supabase
             .from('profiles')
-            .select('id, name, normalized_name, avatar_url')
+            .select('id, name, normalized_name, avatar_url, user_id')
             .eq('normalized_name', norm)
             .maybeSingle();
           if (refetched) {
@@ -418,15 +457,19 @@ export async function saveCompletedRace({
             byNormName.set(refetched.normalized_name || norm, refetched);
           }
         }
-      } else if (!matched.avatar_url && row.photo) {
+      } else if (
+        !matched.avatar_url &&
+        row.photo &&
+        canUserEditProfile(matched, currentUserId, isAdmin)
+      ) {
         const uploadedUrl = await uploadAvatarFromUri(row.photo, row.playerName);
         if (uploadedUrl) {
           const { data: updated } = await supabase
             .from('profiles')
             .update({ avatar_url: uploadedUrl })
             .eq('id', matched.id)
-            .select('id, name, normalized_name, avatar_url')
-            .single();
+            .select('id, name, normalized_name, avatar_url, user_id')
+            .maybeSingle();
           if (updated) matched = updated;
         }
       }
@@ -520,7 +563,7 @@ export async function fetchScoreboardData() {
     const [profilesRes, racesRes] = await Promise.all([
       supabase
         .from('profiles')
-        .select('id, name, normalized_name, avatar_url, created_at, updated_at')
+        .select('id, name, normalized_name, avatar_url, user_id, created_at, updated_at')
         .order('name', { ascending: true }),
       supabase
         .from('races')
@@ -538,6 +581,7 @@ export async function fetchScoreboardData() {
       ...p,
       name: sanitizePlayerName(p.name) || 'Coureur',
       avatar_url: sanitizePhotoUri(p.avatar_url),
+      user_id: p.user_id || null,
     }));
 
     const cleanRaces = (racesRes.data || []).map((race) => ({

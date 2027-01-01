@@ -10,6 +10,7 @@ import {
 const PLAYERS_KEY = '@letapegame:players:v1';
 const ACTIVE_RACE_KEY = '@letapegame:active_race:v1';
 const CACHED_PROFILES_KEY = '@letapegame:cached_profiles:v1';
+const CACHED_SETTINGS_KEY = '@letapegame:game_settings:v1';
 
 export async function savePlayers(players) {
   try {
@@ -102,7 +103,12 @@ export async function loadCachedProfiles() {
 
 export async function clearAllLocalData() {
   try {
-    await AsyncStorage.multiRemove([PLAYERS_KEY, ACTIVE_RACE_KEY, CACHED_PROFILES_KEY]);
+    await AsyncStorage.multiRemove([
+      PLAYERS_KEY,
+      ACTIVE_RACE_KEY,
+      CACHED_PROFILES_KEY,
+      CACHED_SETTINGS_KEY,
+    ]);
   } catch (err) {
     console.warn('clearAllLocalData failed:', err);
   }

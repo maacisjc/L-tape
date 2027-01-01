@@ -72,6 +72,11 @@ export function undoLastAction(state) {
   };
 }
 
+export function generateJoinCode(randomFn = secureRandom) {
+  const raw = Math.floor(Math.max(0, Math.min(0.9999999, Number(randomFn()) || 0)) * 10000);
+  return String(raw).padStart(4, '0');
+}
+
 export function getStageLength(stage) {
   const keys = Object.keys(stage?.heights || {});
   return keys.length > 0 ? keys.length : 20;
@@ -107,6 +112,7 @@ export function createInitialRaceState(
 
   return {
     raceUid: generateSecureId('race'),
+    joinCode: generateJoinCode(randomFn),
     stageKey,
     stageLength,
     pifPafDuration: safePifPaf,
@@ -431,6 +437,52 @@ export function vomiPlayer(state, playerId, stage) {
       undoStack: pushUndoSnapshot(state),
     },
     events,
+  };
+}
+
+export function penalizePlayerLevel(state, stageData, playerId) {
+  const dataMap = stageData?.data && typeof stageData.data === 'object' ? stageData.data : stageData || {};
+  const stageLength = state?.stageLength || getStageLength(stageData);
+  const p = (state?.ps || []).find((x) => x.id === playerId);
+
+  // Anti-triche Host : ne s'applique qu'aux coureurs actifs en course (jamais DNF / DOPÉ / fini)
+  if (!p || p.dnf || p.dope || p.f) {
+    return state;
+  }
+
+  const nextLvl = Math.max(1, p.lvl - 1);
+  const nextTimer = dataMap[nextLvl]?.t ?? 300;
+  const nextPs = state.ps.map((x) =>
+    x.id === playerId ? { ...x, lvl: nextLvl, t: nextTimer } : x
+  );
+
+  let nextSpr = state.spr;
+  let nextSt = state.st;
+  let nextActivator = state.sprintActivatorId;
+  let nextPending = state.pifPafPendingRanking;
+
+  if (p.lvl === stageLength && nextLvl < stageLength && state.spr && !state.isPifPafCompleted) {
+    const remainingAtMax = nextPs.filter(
+      (x) => !x.dnf && !x.dope && !x.f && x.lvl === stageLength
+    );
+    if (remainingAtMax.length === 0) {
+      nextSpr = false;
+      nextSt = state.pifPafDuration || PIF_PAF_DURATION;
+      nextActivator = null;
+      nextPending = false;
+    } else if (state.sprintActivatorId === playerId) {
+      nextActivator = remainingAtMax[0].id;
+    }
+  }
+
+  return {
+    ...state,
+    ps: nextPs,
+    spr: nextSpr,
+    st: nextSt,
+    sprintActivatorId: nextActivator,
+    pifPafPendingRanking: nextPending,
+    undoStack: pushUndoSnapshot(state),
   };
 }
 

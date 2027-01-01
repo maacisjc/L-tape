@@ -314,6 +314,7 @@ function serializeCompactLiveState(raceState) {
 
   return {
     raceUid: raceState.raceUid,
+    joinCode: /^\d{4}$/.test(String(raceState.joinCode || '')) ? String(raceState.joinCode) : null,
     stageKey: raceState.stageKey,
     stageLength: raceState.stageLength,
     pifPafDuration: raceState.pifPafDuration || 600,
@@ -361,10 +362,14 @@ export async function publishLiveRaceState({
     return { ok: false };
   }
   const effectiveStatus = status || (paused ? 'paused' : 'running');
+  const safeJoinCode = /^\d{4}$/.test(String(raceState.joinCode || ''))
+    ? String(raceState.joinCode)
+    : null;
   try {
     const { error } = await supabase.from('live_races').upsert(
       {
         race_uid: String(raceState.raceUid).slice(0, 80),
+        join_code: safeJoinCode,
         stage_id: raceState.stageKey,
         stage_title: (stageTitle || raceState.stageKey || "L'ÉTAPE").slice(0, 60),
         status: effectiveStatus,

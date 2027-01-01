@@ -295,9 +295,16 @@ export function sanitizeRaceState(rawState, stagesMap) {
   const activatorId = sanitizeId(rawState.sprintActivatorId);
   const sprintActivatorId = activatorId && playerById.has(activatorId) ? activatorId : null;
   const raceUid = sanitizeId(rawState.raceUid) || generateSecureId('race');
+  const rawPin = typeof rawState.joinCode === 'string' || typeof rawState.joinCode === 'number'
+    ? String(rawState.joinCode).trim()
+    : '';
+  const joinCode = /^\d{4}$/.test(rawPin)
+    ? rawPin
+    : String(Math.floor(secureRandom() * 10000)).padStart(4, '0');
 
   return {
     raceUid,
+    joinCode,
     stageKey,
     stageLength,
     pifPafDuration: clampInt(rawState.pifPafDuration, 60, 3600, 600),

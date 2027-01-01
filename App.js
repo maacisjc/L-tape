@@ -15,6 +15,7 @@ import GameScreen from './src/screens/GameScreen.js';
 import PodiumScreen from './src/screens/PodiumScreen.js';
 import ScoreboardScreen from './src/screens/ScoreboardScreen.js';
 import AdminScreen from './src/screens/AdminScreen.js';
+import CompanionScreen from './src/screens/CompanionScreen.js';
 import { COLORS, injectWebFlandersStyles } from './src/theme/flandersTheme.js';
 import { registerPwaServiceWorker } from './src/utils/pwa.js';
 
@@ -43,6 +44,7 @@ const LINKING_CONFIG = {
       Podium: 'podium',
       Scoreboard: 'scores',
       Admin: 'admin',
+      Companion: 'join/:raceUid',
     },
   },
 };
@@ -73,6 +75,7 @@ export default function App() {
               <Stack.Screen name="Podium" component={PodiumScreen} />
               <Stack.Screen name="Scoreboard" component={ScoreboardScreen} />
               <Stack.Screen name="Admin" component={AdminScreen} />
+              <Stack.Screen name="Companion" component={CompanionScreen} />
             </Stack.Navigator>
           </NavigationContainer>
           <PlayerAccountModal />

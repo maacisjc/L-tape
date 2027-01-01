@@ -27,6 +27,7 @@ import {
   tickRaceState,
   pressPlayer,
   vomiPlayer,
+  penalizePlayerLevel,
   revivePlayer,
   completePifPafRanking,
   canUndo,
@@ -39,7 +40,23 @@ import {
   areAllEliminated,
   formatTime,
   formatGlobalTime,
+  generateJoinCode,
 } from '../utils/gameLogic';
+import {
+  buildCompanionJoinUrl,
+  processCompanionAction,
+  appendCompanionLog,
+} from '../utils/companionLogic';
+import {
+  fetchCompanionClaims,
+  subscribeCompanionClaims,
+  releaseCompanionClaim,
+  fetchPendingCompanionActions,
+  subscribeCompanionActions,
+  acknowledgeCompanionAction,
+} from '../utils/companionService';
+import { isSupabaseConfigured } from '../utils/supabaseClient';
+import QrCodeSvg from '../components/QrCodeSvg';
 import { saveActiveRace, clearActiveRace } from '../utils/storage';
 import {
   DEFAULT_GAME_SETTINGS,
@@ -100,7 +117,12 @@ export default function GameScreen({ route, navigation }) {
     );
     const initialPifPaf = initialGameSettings?.pif_paf_duration || PIF_PAF_DURATION;
     if (restoredRace && restoredRace.stageKey === stageKey && Array.isArray(restoredRace.ps)) {
-      return restoredRace;
+      return {
+        ...restoredRace,
+        joinCode: /^\d{4}$/.test(String(restoredRace.joinCode || ''))
+          ? String(restoredRace.joinCode)
+          : generateJoinCode(),
+      };
     }
     return createInitialRaceState(initP, stageKey, initialStage, undefined, initialPifPaf, {
       ravitoEnabled: Boolean((initialGameSettings || DEFAULT_GAME_SETTINGS)?.ravito_enabled),
@@ -121,8 +143,19 @@ export default function GameScreen({ route, navigation }) {
   const [showPifPafRanking, setShowPifPafRanking] = useState(false);
   const [pifPafRanking, setPifPafRanking] = useState([]);
   const [showQuitConfirm, setShowQuitConfirm] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [urlCopied, setUrlCopied] = useState(false);
+  const [companionClaims, setCompanionClaims] = useState([]);
+  const [companionLogs, setCompanionLogs] = useState([]);
+  const [companionLogExpanded, setCompanionLogExpanded] = useState(false);
+  const [penaltyToast, setPenaltyToast] = useState(null); // { name, level }
   const [adminAnnouncement, setAdminAnnouncement] = useState(null); // { message, tone }
   const punctureTimeoutRef = useRef(null);
+  const penaltyTimeoutRef = useRef(null);
+  const copyTimeoutRef = useRef(null);
+  const companionClaimsRef = useRef({});
+  const lastCompanionAdvanceRef = useRef({});
+  const processedCompanionActionIdsRef = useRef(new Set());
 
   const pausedRef = useRef(paused);
   useEffect(() => {
@@ -205,6 +238,8 @@ export default function GameScreen({ route, navigation }) {
     return () => {
       if (navTimeoutRef.current) clearTimeout(navTimeoutRef.current);
       if (punctureTimeoutRef.current) clearTimeout(punctureTimeoutRef.current);
+      if (penaltyTimeoutRef.current) clearTimeout(penaltyTimeoutRef.current);
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
     };
   }, []);
 
@@ -479,6 +514,151 @@ export default function GameScreen({ route, navigation }) {
     };
   }, [currentStage, processRemoteCommand]);
 
+  // --- RÉCEPTION DES CLAIMS & ACTIONS COMPAGNON (QR CODE) ---
+  const refreshCompanionClaims = useCallback(async () => {
+    const uid = raceRef.current?.raceUid;
+    if (!uid || !isSupabaseConfigured()) return;
+    const { claims } = await fetchCompanionClaims(uid);
+    const list = claims || [];
+    setCompanionClaims(list);
+    const map = {};
+    for (const c of list) {
+      map[c.player_id] = c.device_id;
+    }
+    companionClaimsRef.current = map;
+  }, []);
+
+  const processIncomingCompanionAction = useCallback(
+    async (action) => {
+      if (!action || !action.id || processedCompanionActionIdsRef.current.has(action.id)) return;
+      processedCompanionActionIdsRef.current.add(action.id);
+
+      const stage = currentStageRef.current;
+      if (!stage) {
+        await acknowledgeCompanionAction(action.id, 'rejected', 'Étape indisponible');
+        return;
+      }
+
+      const result = processCompanionAction(raceRef.current, action, stage, {
+        paused: pausedRef.current,
+        nowMs: Date.now(),
+        lastAdvanceByPlayer: lastCompanionAdvanceRef.current,
+        claimedByDevice: companionClaimsRef.current,
+      });
+
+      lastCompanionAdvanceRef.current = result.lastAdvanceByPlayer;
+
+      if (result.logEntry) {
+        setCompanionLogs((curr) => appendCompanionLog(curr, result.logEntry, 5));
+      }
+
+      if (result.accepted && result.state !== raceRef.current) {
+        commitState(result.state);
+        lastSavedAtRef.current = Date.now();
+        if (!isRaceOver(result.state)) {
+          saveActiveRace(result.state);
+        }
+        pushLiveSnapshot(result.state, {
+          status: isRaceOver(result.state) ? 'finished' : null,
+        });
+      }
+
+      if (result.events && result.events.length > 0) {
+        handleEvents(result.events, result.state);
+      }
+
+      await acknowledgeCompanionAction(action.id, result.status, result.reason || '');
+    },
+    [commitState, handleEvents, pushLiveSnapshot]
+  );
+
+  useEffect(() => {
+    const uid = raceRef.current?.raceUid;
+    if (!uid || !currentStage || !isSupabaseConfigured()) return undefined;
+
+    let active = true;
+    const drainActions = async () => {
+      const pending = await fetchPendingCompanionActions(uid);
+      for (const act of pending) {
+        if (!active) break;
+        await processIncomingCompanionAction(act);
+      }
+    };
+
+    refreshCompanionClaims();
+    drainActions();
+
+    const unsubClaims = subscribeCompanionClaims(uid, () => {
+      if (active) refreshCompanionClaims();
+    });
+    const unsubActions = subscribeCompanionActions(uid, (act) => {
+      if (active) processIncomingCompanionAction(act);
+    });
+    const poll = setInterval(() => {
+      if (active && !isRaceOver(raceRef.current)) {
+        drainActions();
+      }
+    }, 3000);
+
+    return () => {
+      active = false;
+      unsubClaims();
+      unsubActions();
+      clearInterval(poll);
+    };
+  }, [currentStage, refreshCompanionClaims, processIncomingCompanionAction]);
+
+  const handleReleaseClaim = useCallback(
+    async (playerId) => {
+      const uid = raceRef.current?.raceUid;
+      const pin = raceRef.current?.joinCode;
+      if (!uid || !playerId) return;
+      const res = await releaseCompanionClaim({ raceUid: uid, playerId, joinCode: pin });
+      if (res.ok) {
+        await refreshCompanionClaims();
+      }
+    },
+    [refreshCompanionClaims]
+  );
+
+  const handlePenalize = useCallback(
+    (id) => {
+      if (effectivePausedRef.current || !currentStage) return;
+      const target = raceRef.current.ps.find((p) => p.id === id);
+      if (!target || target.dnf || target.dope || target.f) return;
+      const next = penalizePlayerLevel(raceRef.current, stageData, id);
+      if (next !== raceRef.current) {
+        commitState(next);
+        lastSavedAtRef.current = Date.now();
+        saveActiveRace(next);
+        pushLiveSnapshot(next);
+        const updated = next.ps.find((p) => p.id === id);
+        if (penaltyTimeoutRef.current) clearTimeout(penaltyTimeoutRef.current);
+        setPenaltyToast({ name: target.name, level: updated?.lvl ?? target.lvl });
+        penaltyTimeoutRef.current = setTimeout(() => {
+          setPenaltyToast(null);
+          penaltyTimeoutRef.current = null;
+        }, 4500);
+      }
+    },
+    [currentStage, stageData, commitState, pushLiveSnapshot]
+  );
+
+  const handleCopyJoinUrl = useCallback(async (url) => {
+    if (!url || Platform.OS !== 'web' || typeof navigator === 'undefined') return;
+    try {
+      await navigator.clipboard?.writeText(url);
+      setUrlCopied(true);
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+      copyTimeoutRef.current = setTimeout(() => {
+        setUrlCopied(false);
+        copyTimeoutRef.current = null;
+      }, 2500);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }, []);
+
   // --- TIMER BASÉ SUR L'HORODATAGE RÉEL ---
   useEffect(() => {
     if (!currentStage) return undefined;
@@ -640,7 +820,8 @@ export default function GameScreen({ route, navigation }) {
         else if (showPifPafRanking) {
           setShowPifPafRanking(false);
           setPifPafRanking([]);
-        } else if (showQuitConfirm) setShowQuitConfirm(false);
+        } else if (showQrModal) setShowQrModal(false);
+        else if (showQuitConfirm) setShowQuitConfirm(false);
         else if (paused) setPaused(false);
         else setShowQuitConfirm(true);
         return;
@@ -650,6 +831,7 @@ export default function GameScreen({ route, navigation }) {
         ravitoLevel !== null ||
         sprintAlertPlayer !== null ||
         showPifPafRanking ||
+        showQrModal ||
         showQuitConfirm;
 
       if (anyModalOpen) return;
@@ -844,6 +1026,13 @@ export default function GameScreen({ route, navigation }) {
     };
   }, [hasUrgent, isEffectivelyPaused, pulseAnim, useNativeDriver]);
 
+  const joinOrigin =
+    Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://l-tape.vercel.app';
+  const joinUrl = buildCompanionJoinUrl(joinOrigin, raceState.raceUid, raceState.joinCode);
+  const compactHeader = SW < 640;
+
   // --- CALCUL RESPONSIVE DES CARTES (Mobile portrait/paysage, Tablette, Ordinateur) ---
   const showDesktopHints = Platform.OS === 'web' && SW >= 900 && SH >= 580;
   const maxCols =
@@ -1022,16 +1211,33 @@ export default function GameScreen({ route, navigation }) {
             )}
           </View>
 
-          {/* Ligne du bas : vomi + badge niveau + bières */}
+          {/* Ligne du bas : vomi + pénalité -1 + badge niveau + bières */}
           <View style={s.bottomRow}>
-            <TouchableOpacity
-              style={[s.vomiMini, (item.dnf || item.dope || isValidatedFinish) && { opacity: 0.25 }]}
-              onPress={() => handleVomi(item.id)}
-              disabled={isEffectivelyPaused || item.dnf || item.dope || isValidatedFinish}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            >
-              <Text style={{ fontSize: compact ? 14 : 16 }}>🤮</Text>
-            </TouchableOpacity>
+            <View style={s.bottomLeftActions}>
+              <TouchableOpacity
+                style={[s.vomiMini, (item.dnf || item.dope || isValidatedFinish) && { opacity: 0.25 }]}
+                onPress={() => handleVomi(item.id)}
+                disabled={isEffectivelyPaused || item.dnf || item.dope || isValidatedFinish}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 4 }}
+              >
+                <Text style={{ fontSize: compact ? 14 : 16 }}>🤮</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  s.penaltyBtn,
+                  (isEffectivelyPaused || item.dnf || item.dope || item.f || item.lvl <= 1) && {
+                    opacity: 0.28,
+                  },
+                ]}
+                onPress={() => handlePenalize(item.id)}
+                disabled={isEffectivelyPaused || item.dnf || item.dope || item.f || item.lvl <= 1}
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+                accessibilityRole="button"
+                accessibilityLabel={`Pénalité arbitre moins 1 niveau sur ${item.name}`}
+              >
+                <Text style={s.penaltyBtnText}>-1</Text>
+              </TouchableOpacity>
+            </View>
             <View style={s.bottomInfo}>
               <Text style={[s.lvlBadge, { backgroundColor: accent, color: badgeInk }]}>
                 {item.dnf
@@ -1095,6 +1301,26 @@ export default function GameScreen({ route, navigation }) {
             </View>
 
             <View style={s.headerRight}>
+              {isSupabaseConfigured() && (
+                <TouchableOpacity
+                  style={[
+                    s.qrHeaderBtn,
+                    companionClaims.length > 0 && { borderColor: COLORS.cyan },
+                  ]}
+                  onPress={() => {
+                    refreshCompanionClaims();
+                    setShowQrModal(true);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Ouvrir le QR code pour rejoindre la course"
+                >
+                  <Text style={s.qrHeaderBtnText}>
+                    {compactHeader
+                      ? `📱 QR${companionClaims.length > 0 ? ` (${companionClaims.length})` : ''}`
+                      : `📱 REJOINDRE (QR)${companionClaims.length > 0 ? ` • ${companionClaims.length}` : ''}`}
+                  </Text>
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
                 style={[
                   s.undoBtn,
@@ -1105,7 +1331,7 @@ export default function GameScreen({ route, navigation }) {
                 accessibilityRole="button"
                 accessibilityLabel="Annuler la dernière action"
               >
-                <Text style={s.undoBtnText}>↶ ANNULER</Text>
+                <Text style={s.undoBtnText}>{compactHeader ? '↶' : '↶ ANNULER'}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[s.iconSquareBtn, paused && { borderColor: COLORS.yellow, backgroundColor: COLORS.yellow }]}
@@ -1381,6 +1607,76 @@ export default function GameScreen({ route, navigation }) {
           </View>
         )}
 
+        {/* TOAST PUBLIC PÉNALITÉ ARBITRE (-1 LVL) */}
+        {penaltyToast ? (
+          <View style={s.penaltyToastBar}>
+            <Text style={s.penaltyToastText} numberOfLines={2}>
+              ⚖️  PÉNALITÉ ARBITRE : -1 LVL sur {penaltyToast.name} (LVL {String(penaltyToast.level).padStart(2, '0')})
+            </Text>
+            <TouchableOpacity
+              onPress={() => {
+                if (penaltyTimeoutRef.current) {
+                  clearTimeout(penaltyTimeoutRef.current);
+                  penaltyTimeoutRef.current = null;
+                }
+                setPenaltyToast(null);
+              }}
+              style={s.punctureBannerDismiss}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer la pénalité"
+            >
+              <Text style={{ color: COLORS.white, fontWeight: '900', fontSize: 13 }}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {/* BANDEAU / TIROIR COMPACT DES 5 DERNIÈRES ACTIONS COMPAGNON */}
+        {companionLogs.length > 0 && (
+          <View style={s.companionLogBar}>
+            <TouchableOpacity
+              style={s.companionLogHeader}
+              onPress={() => setCompanionLogExpanded((v) => !v)}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+            >
+              <Text style={s.companionLogLatest} numberOfLines={1}>
+                📱 {companionLogs[0].time} • {companionLogs[0].playerName} •{' '}
+                <Text
+                  style={{
+                    color: companionLogs[0].accepted ? COLORS.cyan : COLORS.red,
+                  }}
+                >
+                  {companionLogs[0].label}
+                </Text>
+              </Text>
+              <Text style={s.companionLogToggle}>
+                {companionLogExpanded ? 'MASQUER ▲' : `LOG (${companionLogs.length}) ▼`}
+              </Text>
+            </TouchableOpacity>
+            {companionLogExpanded && (
+              <View style={s.companionLogList}>
+                {companionLogs.slice(0, 5).map((entry) => (
+                  <View key={String(entry.id)} style={s.companionLogItem}>
+                    <Text style={s.companionLogTime}>{entry.time}</Text>
+                    <Text style={s.companionLogName} numberOfLines={1}>
+                      {entry.playerName}
+                    </Text>
+                    <Text
+                      style={[
+                        s.companionLogAction,
+                        { color: entry.accepted ? COLORS.green : COLORS.red },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {entry.label}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
+        )}
+
         {/* BARRE DE RACCOURCIS CLAVIER (DESKTOP WEB) */}
         {showDesktopHints && (
           <View style={s.desktopHintBar}>
@@ -1640,6 +1936,103 @@ export default function GameScreen({ route, navigation }) {
                 />
               </View>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* MODAL QR CODE — REJOINDRE LA COURSE (MODE COMPAGNON) */}
+      <Modal
+        visible={showQrModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowQrModal(false)}
+      >
+        <View style={s.mBg}>
+          <View style={[s.modalShell, { maxWidth: 440, borderColor: COLORS.cyan }]}>
+            <View style={[s.modalBanner, { backgroundColor: COLORS.cyan }]}>
+              <Text style={[s.modalBannerText, { color: COLORS.ink }]}>
+                📱 REJOINDRE LA COURSE
+              </Text>
+              <SectorBadge type="sprint" size={22} bgColor={COLORS.ink} inkColor={COLORS.cyan} />
+            </View>
+            <CobbleRibbon color={COLORS.cyan} bgColor={COLORS.bgDeep} rows={1} cellSize={11} width={440} />
+            <ScrollView
+              contentContainerStyle={[s.modalInner, { gap: 12 }]}
+              style={{ maxHeight: Math.max(320, SH - 140) }}
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={[s.mSub, { marginBottom: 0 }]}>
+                Scanne ce QR code avec un téléphone pour contrôler 1 ou plusieurs dossards en temps réel.
+              </Text>
+
+              <View style={s.qrBox}>
+                <QrCodeSvg value={joinUrl} size={204} />
+              </View>
+
+              <View style={s.pinCard}>
+                <Text style={s.pinLabel}>CODE PIN D'ACCÈS</Text>
+                <Text style={s.pinValue}>{raceState.joinCode || '----'}</Text>
+              </View>
+
+              <View style={s.joinUrlBox}>
+                <Text style={s.joinUrlText} numberOfLines={2}>
+                  {joinUrl}
+                </Text>
+                {Platform.OS === 'web' && (
+                  <TouchableOpacity
+                    style={s.copyUrlBtn}
+                    onPress={() => handleCopyJoinUrl(joinUrl)}
+                    accessibilityRole="button"
+                  >
+                    <Text style={s.copyUrlBtnText}>{urlCopied ? '✓ COPIÉ' : 'COPIER'}</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {/* LISTE DES DOSSARDS REVENDIQUÉS */}
+              <View style={{ width: '100%', gap: 6 }}>
+                <Text style={s.pifSectionLabel}>
+                  DOSSARDS REVENDIQUÉS ({companionClaims.length}/{ps.length})
+                </Text>
+                {companionClaims.length === 0 ? (
+                  <View style={s.emptyClaimsBox}>
+                    <Text style={s.emptyClaimsText}>
+                      Aucun téléphone connecté pour le moment.
+                    </Text>
+                  </View>
+                ) : (
+                  companionClaims.map((claim) => {
+                    const rider = ps.find((p) => p.id === claim.player_id);
+                    return (
+                      <View key={`${claim.race_uid}-${claim.player_id}`} style={s.claimItemRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={s.claimItemName} numberOfLines={1}>
+                            #{String(rider?.n || '?').padStart(2, '0')} {rider?.name || claim.player_id}
+                          </Text>
+                          <Text style={s.claimItemMeta} numberOfLines={1}>
+                            Appareil {String(claim.device_id || '').slice(-6)}
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={s.releaseClaimBtn}
+                          onPress={() => handleReleaseClaim(claim.player_id)}
+                          accessibilityRole="button"
+                        >
+                          <Text style={s.releaseClaimBtnText}>LIBÉRER</Text>
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+
+              <FlandersButton
+                label="FERMER"
+                onPress={() => setShowQrModal(false)}
+                bgColor={COLORS.yellow}
+                style={{ width: '100%', marginTop: 4 }}
+              />
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -2173,5 +2566,228 @@ const s = StyleSheet.create({
   adminBroadcastDismiss: {
     paddingHorizontal: 6,
     paddingVertical: 2,
+  },
+  qrHeaderBtn: {
+    height: 34,
+    paddingHorizontal: 9,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  qrHeaderBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.cyan,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  bottomLeftActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  penaltyBtn: {
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 2,
+  },
+  penaltyBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.orange,
+    fontSize: 9,
+    fontWeight: '900',
+  },
+  penaltyToastBar: {
+    width: '100%',
+    backgroundColor: COLORS.red,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    gap: 10,
+  },
+  penaltyToastText: {
+    flex: 1,
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 12,
+    fontWeight: '900',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  companionLogBar: {
+    width: '100%',
+    backgroundColor: COLORS.bgDeep,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  companionLogHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  companionLogLatest: {
+    flex: 1,
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  companionLogToggle: {
+    fontFamily: FONTS.mono,
+    color: COLORS.cyan,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  companionLogList: {
+    marginTop: 6,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+    gap: 3,
+  },
+  companionLogItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  companionLogTime: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 9,
+  },
+  companionLogName: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 11,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    flex: 1,
+  },
+  companionLogAction: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  qrBox: {
+    backgroundColor: COLORS.white,
+    padding: 10,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pinCard: {
+    width: '100%',
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1.5,
+    borderColor: COLORS.yellow,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    ...SHAPES.tile,
+  },
+  pinLabel: {
+    fontFamily: FONTS.pixel,
+    color: COLORS.yellow,
+    fontSize: 9,
+    letterSpacing: 1.1,
+  },
+  pinValue: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 34,
+    fontWeight: '900',
+    letterSpacing: 10,
+    marginTop: 2,
+  },
+  joinUrlBox: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    ...SHAPES.badge,
+  },
+  joinUrlText: {
+    flex: 1,
+    fontFamily: FONTS.mono,
+    color: COLORS.textSecondary,
+    fontSize: 10,
+  },
+  copyUrlBtn: {
+    backgroundColor: COLORS.cyan,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    ...SHAPES.badge,
+  },
+  copyUrlBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.ink,
+    fontSize: 9,
+    fontWeight: '900',
+  },
+  emptyClaimsBox: {
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 12,
+    alignItems: 'center',
+    ...SHAPES.badge,
+  },
+  emptyClaimsText: {
+    fontFamily: FONTS.display,
+    color: COLORS.textMuted,
+    fontSize: 12,
+  },
+  claimItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: COLORS.bgDeep,
+    borderWidth: 1,
+    borderColor: COLORS.cyan,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    ...SHAPES.badge,
+  },
+  claimItemName: {
+    fontFamily: FONTS.display,
+    color: COLORS.white,
+    fontSize: 13,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+  },
+  claimItemMeta: {
+    fontFamily: FONTS.mono,
+    color: COLORS.textMuted,
+    fontSize: 9,
+    marginTop: 1,
+  },
+  releaseClaimBtn: {
+    backgroundColor: COLORS.red,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    ...SHAPES.badge,
+  },
+  releaseClaimBtnText: {
+    fontFamily: FONTS.mono,
+    color: COLORS.white,
+    fontSize: 9,
+    fontWeight: '900',
   },
 });
